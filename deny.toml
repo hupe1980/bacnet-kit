@@ -1,0 +1,27 @@
+# `cargo deny check`: advisories, licences, bans and sources for every feature.
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0"]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# The client blocks and the responder is polled: no feature brings a runtime.
+deny = [
+    { crate = "tokio" },
+    { crate = "async-std" },
+    { crate = "futures-util" },
+    { crate = "openssl-sys" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -1,243 +1,234 @@
 #![cfg(feature = "cli")]
-use std::process::Command;
+mod common;
+use serde_json::Value as Json;
+use std::{
+    io::{BufRead, BufReader},
+    net::UdpSocket,
+    process::{Child, Command, Output, Stdio},
+};
+
+fn kit(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_bacnet-kit"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+fn text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).unwrap()
+}
+
+struct Simulator {
+    child: Child,
+    address: String,
+}
+impl Simulator {
+    fn start(extra: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_bacnet-kit"))
+            .args(["--json", "serve", "127.0.0.1:0"])
+            .args(extra)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let ready: Json = serde_json::from_str(&line).unwrap();
+        let address = ready["address"].as_str().unwrap().to_owned();
+        Self { child, address }
+    }
+    fn run(&self, command: &str, args: &[&str]) -> Output {
+        kit(&[&[command, &self.address], args].concat())
+    }
+    /// Run with --json and parse every line.
+    fn json(&self, command: &str, args: &[&str]) -> Vec<Json> {
+        let output = self.run(command, &[args, &["--json"]].concat());
+        text(&output.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+}
+impl Drop for Simulator {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 #[test]
-fn local_demo_and_help() {
-    // 001-commissioning/SR-004
-    let exe = env!("CARGO_BIN_EXE_bacnet-kit");
-    let demo = Command::new(exe).arg("demo").output().unwrap();
-    assert!(demo.status.success());
-    let out = String::from_utf8(demo.stdout).unwrap();
-    assert!(out.contains("21.5 °C") && out.contains("normal"));
-    let help = Command::new(exe).arg("--help").output().unwrap();
-    assert!(
-        String::from_utf8(help.stdout)
-            .unwrap()
-            .contains("127.0.0.1:47808")
+fn the_demo_needs_no_arguments() {
+    let output = kit(&["demo"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let shown = text(&output.stdout);
+    assert!(shown.contains("Supply temperature  21.5 degrees-celsius"));
+    assert!(shown.contains("Temperature setpoint  23.5 degrees-celsius"));
+}
+
+#[test]
+fn a_reading_shows_the_fault_next_to_the_value() {
+    let sim = Simulator::start(&["--fault"]);
+    let output = sim.run("read", &["ai:1"]);
+    assert_eq!(
+        text(&output.stdout),
+        "analog-input:1  Supply temperature  21.5 degrees-celsius  [fault]\n"
     );
+    let row = &sim.json("read", &["ai:1"])[0];
+    assert_eq!(row["value"], 21.5);
+    assert_eq!(row["units"], "degrees-celsius");
+    assert_eq!(row["status"], serde_json::json!(["fault"]));
+}
+
+#[test]
+fn one_refused_row_fails_the_command_and_keeps_the_others() {
+    let sim = Simulator::start(&[]);
+    let output = sim.run("read", &["ai:9", "ai:1/units", "bi:1"]);
+    assert_eq!(output.status.code(), Some(3));
+    let lines: Vec<_> = text(&output.stdout).lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "analog-input:9  unknown-object (object error)",
+            "analog-input:1/units  degrees-celsius",
+            "binary-input:1  Filter alarm  inactive (Clean)",
+        ]
+    );
+    let rows = sim.json("read", &["ai:9"]);
+    assert_eq!(rows[0]["error"], "unknown-object (object error)");
+}
+
+#[test]
+fn writes_report_slot_and_effective_value() {
+    let sim = Simulator::start(&["--writable"]);
+    let output = sim.run("write", &["av:1", "25"]);
+    assert_eq!(output.status.code(), Some(2), "a priority is required");
+    assert!(text(&output.stderr).contains("--priority"));
     assert!(
-        !Command::new(exe)
-            .args(["read", "bad", "1"])
-            .output()
-            .unwrap()
+        sim.run("write", &["av:1", "25", "--priority", "8"])
             .status
             .success()
     );
-}
-
-#[test]
-fn supervised_commands_stay_local_and_show_effective_readback() {
-    // 002-supervised-commands/SR-003
-    let exe = env!("CARGO_BIN_EXE_bacnet-kit");
-    let run = Command::new(exe).arg("command-demo").output().unwrap();
-    assert!(run.status.success());
-    let text = String::from_utf8(run.stdout).unwrap();
-    let rows: Vec<_> = text
-        .lines()
-        .skip(2)
-        .map(|s| s.split_whitespace().collect::<Vec<_>>())
-        .collect();
-    assert_eq!(rows[2], ["16", "Set", "18", "°C", "22", "°C"]);
-    assert_eq!(rows[4], ["16", "Relinquish", "NULL", "20", "°C"]);
-    // 011-typed-cli/SR-003
-    let denied = Command::new(exe)
-        .args(["serve", "--commands", "0.0.0.0:0"])
-        .output()
-        .unwrap();
-    assert!(!denied.status.success());
-    assert!(
-        String::from_utf8(denied.stderr)
-            .unwrap()
-            .contains("loopback")
-    );
-}
-
-#[test]
-fn dropped_udp_ack_still_reports_slot_and_effective_value() {
-    // 002-supervised-commands/SR-004
-    let out = Command::new(env!("CARGO_BIN_EXE_bacnet-kit"))
-        .args(["command-demo", "--lose-ack"])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let text = String::from_utf8(out.stdout).unwrap();
-    let lines = text.lines().collect::<Vec<_>>();
-    assert!(
-        lines[4]
-            .split_whitespace()
-            .eq(["16", "Set", "18", "°C", "22", "°C"])
-    );
-    assert!(lines[5].contains("ACK missing"));
-    assert!(lines.last().unwrap().ends_with("20 °C"));
-}
-
-#[test]
-fn captures_both_fixture_modes_and_rejects_external_targets() {
-    let exe = env!("CARGO_BIN_EXE_bacnet-kit");
-    for (args, mode, service_bits) in [
-        (vec!["pics"], "read-only", "[12, 14, 34]"),
-        (
-            vec!["pics", "--commands"],
-            "supervised commands",
-            "[12, 14, 15, 34]",
-        ),
-    ] {
-        let result = Command::new(exe).args(&args).output().unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let report = String::from_utf8(result.stdout).unwrap();
-        assert!(report.contains(mode) && report.contains(service_bits));
-        assert!(report.contains("50 service bits and 65 object-type bits"));
-        assert_eq!(report.contains("PRIORITY_ARRAY"), args.len() == 2);
-        assert_eq!(report.contains("DS-WP-B"), args.len() == 2);
-        assert!(report.contains("Unknown_Property") && report.contains("Product declaration"));
-        assert_eq!(
-            Command::new(exe).args(&args).output().unwrap().stdout,
-            report.as_bytes()
-        );
-    }
-    let failure = Command::new(exe)
-        .args(["pics", "192.0.2.1:47808"])
-        .output()
-        .unwrap();
-    assert!(!failure.status.success());
-    assert!(failure.stdout.is_empty());
-}
-
-// 010-mstp-frame-inspection/SR-002
-#[test]
-fn mstp_offline_inputs_have_one_metadata_only_result() {
-    use std::io::Write;
-    use std::process::Stdio;
-    let exe = env!("CARGO_BIN_EXE_bacnet-kit");
-    let captured = [0x55, 0xff, 0, 1, 2, 0, 0, 0x40];
-    let binary = |input: &[u8]| {
-        let mut child = Command::new(exe)
-            .args(["mstp-frame", "--raw"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(input).unwrap();
-        child.wait_with_output().unwrap()
-    };
-    let raw = binary(&captured);
-    assert!(raw.status.success());
+    let row = &sim.json("write", &["av:1", "-3.5", "--priority", "10"])[0];
+    assert_eq!(row["acknowledged"], true);
     assert_eq!(
-        String::from_utf8_lossy(&raw.stdout),
-        "Frame        TOKEN (0)\nSource       2\nDestination  1\nData octets  0\nWire octets  8\nPad          none\n"
+        (&row["slot"], &row["effective"]),
+        (&(-3.5).into(), &25.0.into())
     );
-    for hex in ["55ff000102000040", "55 FF 00 01\n02 00 00 40"] {
-        let text = Command::new(exe)
-            .args(["mstp-frame", hex])
-            .output()
-            .unwrap();
-        assert!(text.status.success());
-        assert_eq!(raw.stdout, text.stdout);
-    }
-    for input in ["55 f", "secret-content", "55ff000102000040ff00"] {
-        let out = Command::new(exe)
-            .args(["mstp-frame", input])
-            .output()
-            .unwrap();
-        assert!(!out.status.success() && out.stdout.is_empty());
-        assert!(!String::from_utf8_lossy(&out.stderr).contains(input));
-    }
-    let over = binary(&vec![0; bacnet_kit::mstp::MAX_RECORD + 1]);
-    assert!(!over.status.success() && over.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&over.stderr).contains("1517"));
+    let output = sim.run("write", &["av:1", "-3.5", "--priority", "10"]);
+    assert_eq!(
+        text(&output.stdout),
+        "analog-value:1\nAcknowledged  yes\nPriority 10   -3.5\n\
+         Effective     25  (another priority or the device decides)\n"
+    );
+    let row = &sim.json("write", &["av:1", "null", "--priority", "8"])[0];
+    assert_eq!(
+        (&row["slot"], &row["effective"]),
+        (&Json::Null, &(-3.5).into())
+    );
+    let row = &sim.json("write", &["bo:1", "active", "--priority", "8"])[0];
+    assert_eq!(row["effective"], 1);
+    let output = sim.run("write", &["av:1", "warm", "--priority", "8"]);
+    assert_eq!(output.status.code(), Some(2));
+    let output = sim.run("write", &["av:1", "null"]);
+    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]
-fn installed_commands_have_offline_help_and_version() {
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_bacnet-kit"))
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    let root = run(&[]);
-    assert!(root.status.success() && root.stderr.is_empty());
-    assert_eq!(root.stdout, run(&["--help"]).stdout);
-    let version = run(&["--version"]);
-    assert!(version.status.success() && version.stderr.is_empty());
+fn a_read_only_device_refuses_the_command() {
+    let sim = Simulator::start(&[]);
+    let output = sim.run("write", &["av:1", "25", "--priority", "8"]);
+    assert_eq!(output.status.code(), Some(3));
+    assert!(text(&output.stderr).contains("write-access-denied"));
+}
+
+#[test]
+fn every_result_is_one_json_object_per_line() {
+    let sim = Simulator::start(&[]);
+    let rows = sim.json("inspect", &[]);
+    assert_eq!(rows[0]["device"], 1234);
+    assert_eq!(rows.len(), 8);
+    let rows = sim.json("inspect", &["--values"]);
+    assert_eq!(rows[2]["object"], "analog-input:1");
+    assert_eq!(rows[2]["value"], 21.5);
+    let rows = sim.json("discover", &["--wait", "0.3"]);
+    assert_eq!(rows[0]["instance"], 1234);
+    assert_eq!(rows[0]["target"], *sim.address);
+    let rows = sim.json("watch", &["ai:1", "--seconds", "0.3"]);
+    assert_eq!(rows[0]["event"], "read");
+    let output = kit(&["demo", "--json"]);
     assert!(
-        String::from_utf8(version.stdout)
-            .unwrap()
-            .contains(env!("CARGO_PKG_VERSION"))
+        text(&output.stdout)
+            .lines()
+            .all(|l| serde_json::from_str::<Json>(l).is_ok())
     );
-    for command in [
-        "demo",
-        "batch-demo",
-        "command-demo",
-        "pics",
-        "serve",
-        "read",
-        "inspect",
-        "batch",
-        "foreign",
-        "watch",
-        "mstp-frame",
-        "sc-check",
-        "sc-read",
-    ] {
-        let out = run(&[command, "--help"]);
-        let installed = match command {
-            "sc-read" => cfg!(feature = "sc-node"),
-            "sc-check" => cfg!(feature = "sc-pki"),
-            _ => true,
-        };
-        if installed {
-            assert!(out.status.success() && out.stderr.is_empty(), "{command}");
-            assert!(String::from_utf8_lossy(&out.stdout).contains("Usage:"));
-            assert_eq!(out.stdout, run(&["help", command]).stdout);
-        } else {
-            assert_eq!(out.status.code(), Some(2));
-            assert!(String::from_utf8_lossy(&out.stderr).contains("cargo build --features"));
-        }
-    }
+    let output = kit(&["mstp-frame", "55ff000102000040", "--json"]);
+    let row: Json = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(row["frame"], "TOKEN");
 }
 
-// 011-typed-cli/SR-001
 #[test]
-fn invalid_invocations_exit_before_operations() {
-    let mut excessive = vec!["batch", "127.0.0.1:0"];
-    excessive.extend(["analog-input:1/units"; 20]);
-    excessive.extend(["--device", "123"]);
-    excessive.extend(["analog-input:1/units"; 13]);
-    for args in [
-        excessive,
-        vec!["batch", "127.0.0.1:0"],
-        vec!["batch", "127.0.0.1:0", "bad-ref"],
-        vec!["watch", "--seconds", "0", "127.0.0.1:0", "123", "1"],
-        vec!["foreign", "--ttl", "65536", "127.0.0.1:0"],
-        vec!["inspect", "127.0.0.1:0", "--device", "4194303"],
-        vec!["read", "bad-route@127.0.0.1:0", "1"],
-        vec!["pics", "--commands", "--commands"],
-        vec!["mstp-frame", "--raw", "55ff"],
-    ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_bacnet-kit"))
-            .args(&args)
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(2), "{args:?}");
-        assert!(out.stdout.is_empty() && !out.stderr.is_empty());
-    }
+fn failures_have_distinct_statuses() {
+    // Bound but silent.
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = silent.local_addr().unwrap().to_string();
+    let quick = ["--timeout", "0.05"];
+    let run = |args: &[&str]| kit(&[args, &quick].concat()).status.code();
+    assert_eq!(run(&["read", &address, "ai:1"]), Some(4));
+    assert_eq!(run(&["discover", &address, "--wait", "0.1"]), Some(4));
+    // With a type and no priority, only the write itself goes unanswered.
+    let write = [
+        "write",
+        &address,
+        "ai:1/description",
+        "x",
+        "--type",
+        "string",
+    ];
+    assert_eq!(run(&write), Some(5));
+    assert_eq!(run(&["read", "nonsense", "ai:1"]), Some(2));
+    assert_eq!(run(&["read", &address, "ai:1/nonsense"]), Some(2));
+    assert_eq!(run(&["mstp-frame", "55ff"]), Some(1));
 }
 
-// 011-typed-cli/SR-002
 #[test]
-fn protected_commands_omit_values_from_parse_errors() {
-    for command in ["mstp-frame", "sc-read", "sc-check"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_bacnet-kit"))
-            .args([command, "--private-marker-name"])
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(2));
-        assert!(out.stdout.is_empty());
-        assert!(!String::from_utf8_lossy(&out.stderr).contains("private-marker-name"));
+fn an_existing_file_is_not_replaced() {
+    let path = std::env::temp_dir().join(format!("bacnet-kit-{}", std::process::id()));
+    std::fs::write(&path, "mine").unwrap();
+    // The check comes before any request: nothing listens on port 9.
+    let output = kit(&[
+        "file",
+        "127.0.0.1:9",
+        "file:1",
+        "-o",
+        path.to_str().unwrap(),
+    ]);
+    let content = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("already exists"));
+    assert_eq!(content, "mine");
+}
+
+#[test]
+fn a_hostile_name_stays_on_its_line() {
+    use bacnet_kit::{
+        EngineeringUnits,
+        device::{Device, Point, REPLY_CAPACITY},
+    };
+    let peer = common::peer(|datagram| {
+        let name = "Zone\x1b[2J\nanalog-input:2  Fake";
+        let mut points = [Point::analog_input(1, name, 1.0, EngineeringUnits::PERCENT)];
+        let mut device = Device::new(common::info(), &mut points).unwrap();
+        let mut out = [0; REPLY_CAPACITY];
+        let from = "127.0.0.1:1".parse().unwrap();
+        let reply = device.respond(datagram, from, &mut out).unwrap();
+        reply.map(|r| out[..r.len].to_vec()).into_iter().collect()
+    });
+    let address = peer.address.to_string();
+    for options in [&[][..], &["--json"]] {
+        let output = kit(&[&["read", &address, "ai:1"], options].concat());
+        let shown = text(&output.stdout).strip_suffix('\n').unwrap();
+        assert!(!shown.contains(char::is_control), "{shown:?}");
     }
 }

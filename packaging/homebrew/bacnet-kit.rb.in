@@ -1,6 +1,6 @@
 class BacnetKit < Formula
-  desc "Commission BACnet devices and inspect MS/TP frames"
-  homepage "https://crates.io/crates/bacnet-kit"
+  desc "Find, read and command BACnet devices"
+  homepage "https://hupe1980.github.io/bacnet-kit/"
   url "https://static.crates.io/crates/bacnet-kit/bacnet-kit-@VERSION@.crate"
   version "@VERSION@"
   sha256 "@SHA256@"

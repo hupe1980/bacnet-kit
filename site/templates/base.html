@@ -8,7 +8,7 @@
   {% elif section is defined %}
     {% set heading = section.title %}{% set summary = section.description %}{% set canonical = section.permalink %}
   {% else %}
-    {% set heading = "Page unavailable" %}{% set summary = "Return to the BACnet commissioning field guide." %}
+    {% set heading = "Page unavailable" %}{% set summary = "This page does not exist." %}
   {% endif %}
   <title>{{ heading }} · bacnet-kit</title>
   <meta name="description" content="{{ summary }}">
@@ -25,13 +25,33 @@
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
-        "@type": "{% if page is defined %}TechArticle{% elif section.path == "/" %}WebSite{% else %}CollectionPage{% endif %}",
+        {% if page is defined %}
+        "@type": "TechArticle",
+        "headline": {{ heading | json_encode() | safe }},
+        "isPartOf": {"@type": "WebSite", "name": "bacnet-kit", "url": {{ get_url(path="@/_index.md") | json_encode() | safe }}},
+        {% elif section.path == "/" %}
+        "@type": "SoftwareApplication",
+        "name": "bacnet-kit",
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Linux, macOS, Windows",
+        "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
+        "license": "https://spdx.org/licenses/Apache-2.0.html",
+        "sameAs": [{{ config.extra.repository | json_encode() | safe }}, "https://crates.io/crates/bacnet-kit"],
+        {% else %}
+        "@type": "CollectionPage",
         "name": {{ heading | json_encode() | safe }},
+        {% endif %}
         "description": {{ summary | json_encode() | safe }},
         "url": {{ canonical | json_encode() | safe }},
         "inLanguage": "en"
       }
     </script>
+    {% if page is defined %}<script type="application/ld+json">
+      {"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [
+        {"@type": "ListItem", "position": 1, "name": "BACnet field guide", "item": {{ get_url(path="@/docs/_index.md") | json_encode() | safe }}},
+        {"@type": "ListItem", "position": 2, "name": {{ heading | json_encode() | safe }}, "item": {{ canonical | json_encode() | safe }}}
+      ]}
+    </script>{% endif %}
   {% else %}
     <meta name="robots" content="noindex">
   {% endif %}
@@ -51,6 +71,6 @@
     </nav>
   </header>
   <main id="main">{% block content %}{% endblock %}</main>
-  <footer class="wrap foot"><a class="wordmark" href="{{ get_url(path='@/_index.md') }}">bacnet-kit</a><div><a href="{{ get_url(path='@/docs/verification.md') }}">Verification</a><a href="{{ config.extra.repository }}">Source code</a></div></footer>
+  <footer class="wrap foot"><a class="wordmark" href="{{ get_url(path='@/_index.md') }}">bacnet-kit</a><div><a href="{{ get_url(path='@/docs/status.md') }}">Status</a><a href="{{ config.extra.repository }}">Source code</a></div></footer>
 </body>
 </html>

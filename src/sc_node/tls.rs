@@ -116,7 +116,7 @@ pub(super) fn config(
     Ok((Arc::new(config), auth))
 }
 
-// Tokio preserves the rustls error inside the I/O error. Surface only our
+// The I/O error wraps the rustls error. Surface only our
 // closed set of certificate diagnostics, never peer-controlled error text.
 pub(super) fn failure(error: std::io::Error) -> Stage {
     if let Some(Error::InvalidCertificate(rustls::CertificateError::Other(other))) =

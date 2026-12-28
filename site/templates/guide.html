@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block content %}
 <div class="wrap guide-index">
-  <div class="index-head"><div><h1>Field guide</h1><p>Start with a local device, then choose a guide for the link, point or Rust API you’re working with.</p></div>
+  <div class="index-head"><div><h1>BACnet field guide</h1><p>One page for each task, from the first reading to your own BACnet device.</p></div>
   <label class="filter" hidden>Find a guide<input type="search" id="guide-filter" placeholder="Try “COV” or “priority”" autocomplete="off"></label></div>
   {% for group in config.extra.guide_groups %}
   <section class="guide-group"><h2>{{ group }}</h2><div class="guide-rows">

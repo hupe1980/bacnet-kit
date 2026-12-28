@@ -5,7 +5,6 @@ const STANDARD: &[u8] = include_bytes!("fixtures/mstp/standard-501.bin");
 const EXTENDED_MIN: &[u8] = include_bytes!("fixtures/mstp/extended-502.bin");
 const EXTENDED_MAX: &[u8] = include_bytes!("fixtures/mstp/extended-1497.bin");
 
-// 010-mstp-frame-inspection/SR-003
 #[test]
 fn captured_token_and_independent_c_frames_agree() {
     for (raw, kind, data) in [
@@ -31,7 +30,6 @@ fn captured_token_and_independent_c_frames_agree() {
     assert_eq!(EXTENDED_MAX.len() + 1, MAX_RECORD);
 }
 
-// 010-mstp-frame-inspection/SR-001
 #[test]
 fn enforces_complete_records_and_separate_integrity_checks() {
     for raw in [&TOKEN[..], STANDARD, EXTENDED_MIN, EXTENDED_MAX] {

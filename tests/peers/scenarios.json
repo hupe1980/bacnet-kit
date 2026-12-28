@@ -1,0 +1,24 @@
+{
+  "id": "bacnet-kit-responder-v1",
+  "description": "Requests for the device that `bacnet-kit serve --writable` simulates.",
+  "requires_fixture": "device-server-v1",
+  "scenarios": [
+    {"id": "who-is.range", "service": "who-is", "low": 1234, "high": 1234, "expect": {"i-am": [1234]}},
+    {"id": "who-is.other", "service": "who-is", "low": 5000, "high": 5000, "expect": {"i-am": []}},
+    {"id": "read.name", "service": "read-property", "object": "analog-value,1", "property": "object-name", "expect": {"value": {"type": "character-string", "value": "Temperature setpoint"}}},
+    {"id": "read.type", "service": "read-property", "object": "analog-value,1", "property": "object-type", "expect": {"value": {"type": "enumerated", "value": "analog-value"}}},
+    {"id": "read.input", "service": "read-property", "object": "analog-input,1", "property": "present-value", "expect": {"value": {"type": "real", "value": 21.5}}},
+    {"id": "read.binary", "service": "read-property", "object": "binary-input,1", "property": "present-value", "expect": {"value": {"type": "enumerated", "value": "inactive"}}},
+    {"id": "read.unknown-object", "service": "read-property", "object": "analog-value,999", "property": "present-value", "expect": {"error": {"class": "object", "code": "unknown-object"}}},
+    {"id": "read.unknown-property", "service": "read-property", "object": "analog-value,1", "property": 9999, "expect": {"error": {"class": "property", "code": "unknown-property"}}},
+    {"id": "read.not-an-array", "service": "read-property", "object": "analog-value,1", "property": "present-value", "array_index": 1, "expect": {"error": {"class": "property", "code": "property-is-not-an-array"}}},
+    {"id": "read-multiple.mixed", "service": "read-property-multiple", "reads": [{"object": "analog-value,1", "properties": ["object-name"]}, {"object": "analog-value,999", "properties": ["object-name"]}], "expect": {"values": [{"object": "analog-value,1", "property": "object-name", "value": {"type": "character-string", "value": "Temperature setpoint"}}, {"object": "analog-value,999", "property": "object-name", "error": {"class": "object", "code": "unknown-object"}}]}},
+    {"id": "write.command", "service": "write-property", "object": "analog-value,1", "property": "present-value", "priority": 8, "value": {"type": "real", "value": 42.0}, "expect": {"ack": true}},
+    {"id": "write.effective", "service": "read-property", "object": "analog-value,1", "property": "present-value", "expect": {"value": {"type": "real", "value": 42.0}}},
+    {"id": "write.release", "service": "write-property", "object": "analog-value,1", "property": "present-value", "priority": 8, "value": {"type": "null"}, "expect": {"ack": true}},
+    {"id": "write.default", "service": "read-property", "object": "analog-value,1", "property": "present-value", "expect": {"value": {"type": "real", "value": 21.0}}},
+    {"id": "write.wrong-type", "service": "write-property", "object": "analog-value,1", "property": "present-value", "priority": 8, "value": {"type": "character-string", "value": "hello"}, "expect": {"error": {"class": "property", "code": "invalid-data-type"}}},
+    {"id": "write.unknown-object", "service": "write-property", "object": "analog-value,999", "property": "present-value", "priority": 8, "value": {"type": "real", "value": 1.0}, "expect": {"error": {"class": "object", "code": "unknown-object"}}},
+    {"id": "write.input", "service": "write-property", "object": "analog-input,1", "property": "present-value", "priority": 8, "value": {"type": "real", "value": 1.0}, "expect": {"error": {"class": "property", "code": "write-access-denied"}}}
+  ]
+}

@@ -1,4 +1,4 @@
 +++
-title = "BACnet commissioning tools for Rust"
-description = "Read building automation points over BACnet/IP or Secure Connect, inspect MS/TP frames offline, and try a local BACnet device simulator in Rust."
+title = "BACnet command line tool and Rust library"
+description = "Open-source BACnet command line tool and Rust library. Find, read and command devices over BACnet/IP, or turn firmware into a BACnet device."
 +++

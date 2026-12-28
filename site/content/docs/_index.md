@@ -1,6 +1,6 @@
 +++
-title = "BACnet commissioning field guide"
-description = "Practical guides for reading BACnet objects, testing priority writes, checking Secure Connect credentials and integrating the Rust API."
+title = "BACnet guide: read, write, discover"
+description = "How to find BACnet devices, read and write points, reach other networks, and use BACnet from Rust."
 sort_by = "weight"
 template = "guide.html"
 +++
