@@ -1,86 +1,15 @@
-//! Directed delivery to a local device or one station behind a known router.
-use super::{Error, remaining, wire};
-use bacnet_bip_core::codec::{self, Bvll};
-use bacnet_npdu::{Address, Mac, Npdu};
+//! Directed delivery to a local device, or to one station behind a router.
+use super::{Error, RemoteStation};
+use bacnet_bip_codec::Bvll;
+use bacnet_npdu::{MAX_NPDU, NetworkMessageType, Npdu};
 use std::{
-    fmt, io,
+    io,
     net::{Ipv4Addr, SocketAddrV4, UdpSocket},
-    str::FromStr,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-pub(super) const MAX_DATAGRAM: usize = 4 + bacnet_npdu::MAX_NPDU;
-
-/// A remote BACnet network number and a link-layer station address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RemoteStation {
-    network: u16,
-    mac: Mac,
-}
-impl RemoteStation {
-    /// Construct a unicast station. Up to seven address octets cover standard BACnet links.
-    pub fn new(network: u16, mac: &[u8]) -> Result<Self, Error> {
-        if !(1..=65534).contains(&network) || !(1..=7).contains(&mac.len()) {
-            return Err(Error::Invalid(
-                "expected network 1–65534 and 1–7 station octets",
-            ));
-        }
-        Ok(Self {
-            network,
-            mac: Mac::from_slice(mac).expect("bounded station address"),
-        })
-    }
-    pub fn network(&self) -> u16 {
-        self.network
-    }
-    pub fn mac(&self) -> &[u8] {
-        self.mac.as_slice()
-    }
-    fn address(&self) -> Address<'_> {
-        Address {
-            network: self.network,
-            mac: self.mac(),
-        }
-    }
-}
-impl fmt::Display for RemoteStation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:0x", self.network)?;
-        for b in self.mac() {
-            write!(f, "{b:02x}")?;
-        }
-        Ok(())
-    }
-}
-impl FromStr for RemoteStation {
-    type Err = Error;
-    fn from_str(s: &str) -> Result<Self, Error> {
-        let invalid = Error::Invalid("expected NETWORK:0xHEX or NETWORK:DECIMAL (one octet)");
-        let (net, station) = s.split_once(':').ok_or(invalid)?;
-        let net = net
-            .parse()
-            .map_err(|_| Error::Invalid("invalid BACnet network number"))?;
-        if let Some(hex) = station.strip_prefix("0x") {
-            if !hex.is_ascii() || hex.len() > 14 || !hex.len().is_multiple_of(2) {
-                return Err(Error::Invalid("station hex needs 1–7 complete octets"));
-            }
-            let mut mac = [0; 7];
-            for (i, b) in mac.iter_mut().take(hex.len() / 2).enumerate() {
-                let pair = &hex[i * 2..i * 2 + 2];
-                if !pair.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err(Error::Invalid("invalid station hex octet"));
-                }
-                *b = u8::from_str_radix(pair, 16).expect("validated hex octet");
-            }
-            Self::new(net, &mac[..hex.len() / 2])
-        } else {
-            let b = station
-                .parse()
-                .map_err(|_| Error::Invalid("expected a decimal station 0–255 or 0xHEX"))?;
-            Self::new(net, &[b])
-        }
-    }
-}
+/// Room for any B/IP frame, and one octet more to notice oversized datagrams.
+pub(super) const BUFFER: usize = 10 + MAX_NPDU + 1;
 
 pub(super) fn unicast(peer: SocketAddrV4) -> bool {
     peer.port() != 0
@@ -89,108 +18,108 @@ pub(super) fn unicast(peer: SocketAddrV4) -> bool {
         && !peer.ip().is_multicast()
 }
 
-pub(super) fn connected(interface: Ipv4Addr, peer: SocketAddrV4) -> Result<UdpSocket, Error> {
-    if !unicast(peer) {
-        return Err(Error::Invalid(
-            "a unicast IPv4 peer and nonzero UDP port are required",
-        ));
-    }
-    let socket = UdpSocket::bind((interface, 0))?;
-    socket.connect(peer)?;
-    Ok(socket)
+pub(super) fn left(deadline: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
 }
 
-pub(super) fn recv(
-    socket: &UdpSocket,
-    buf: &mut [u8],
-    deadline: Instant,
-) -> Result<Option<usize>, Error> {
-    let Ok(wait) = remaining(deadline) else {
-        return Ok(None);
-    };
-    socket.set_read_timeout(Some(wait))?;
-    match socket.recv(buf) {
-        Ok(n) => Ok(Some(n)),
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::Interrupted | io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(e) => Err(e.into()),
-    }
+/// Errors that end one wait but say nothing about the peer.
+pub(super) fn transient(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
 }
 
-pub(super) struct DirectedSocket {
+pub(super) enum Received<'a> {
+    Nothing,
+    Apdu(&'a [u8]),
+    /// The router reports that it cannot deliver to the station's network.
+    NoRoute,
+}
+
+/// A connected socket: the operating system drops datagrams from other peers.
+pub(super) struct Link {
     udp: UdpSocket,
     interface: Ipv4Addr,
     hop: SocketAddrV4,
     station: Option<RemoteStation>,
 }
-impl DirectedSocket {
+impl Link {
     pub fn open(
         interface: Ipv4Addr,
         hop: SocketAddrV4,
         station: Option<RemoteStation>,
     ) -> Result<Self, Error> {
+        if !unicast(hop) {
+            return Err(Error::Invalid(
+                "expected the unicast IPv4 address of one device",
+            ));
+        }
+        let udp = UdpSocket::bind((interface, 0))?;
+        udp.connect(hop)?;
         Ok(Self {
-            udp: connected(interface, hop)?,
+            udp,
             interface,
             hop,
             station,
         })
     }
+    /// The same destination from a new source port.
     pub fn reopen(&self) -> Result<Self, Error> {
         Self::open(self.interface, self.hop, self.station)
     }
-    pub fn send(&self, deadline: Instant, local_frame: &[u8]) -> Result<(), Error> {
-        self.udp.set_write_timeout(Some(remaining(deadline)?))?;
-        if let Some(station) = self.station {
-            let mut npdu = Npdu::apdu(&local_frame[6..]);
-            npdu.expecting_reply = local_frame[5] & 4 != 0;
-            npdu.destination = Some(station.address());
-            let mut buf = [0; MAX_DATAGRAM];
-            let len = 4 + npdu
-                .encode_into(&mut buf[4..])
-                .map_err(|_| Error::Invalid("routed NPDU exceeds link capacity"))?;
-            let [hi, lo] = (len as u16).to_be_bytes();
-            buf[..4].copy_from_slice(&[0x81, 10, hi, lo]);
-            self.udp.send(&buf[..len])?;
-        } else {
-            self.udp.send(local_frame)?;
-        }
+    pub fn send(&self, apdu: &[u8], expecting_reply: bool) -> Result<(), Error> {
+        let mut npdu = Npdu::apdu(apdu);
+        npdu.expecting_reply = expecting_reply;
+        npdu.destination = self.station.as_ref().map(RemoteStation::address);
+        let mut inner = [0; MAX_NPDU];
+        let mut frame = [0; BUFFER];
+        let n = npdu.encode_into(&mut inner).ok().and_then(|n| {
+            Bvll::OriginalUnicastNpdu(&inner[..n])
+                .encode_into(&mut frame)
+                .ok()
+        });
+        let n = n.ok_or(Error::Invalid("request does not fit in one datagram"))?;
+        self.udp.send(&frame[..n])?;
         Ok(())
     }
-
+    /// Wait for one datagram. Frames that are not for this exchange give `Nothing`.
     pub fn receive<'a>(
         &self,
-        buf: &'a mut [u8; MAX_DATAGRAM + 1],
+        buf: &'a mut [u8; BUFFER],
         deadline: Instant,
-    ) -> Result<Option<&'a [u8]>, Error> {
-        let Some(n) = recv(&self.udp, buf, deadline)? else {
-            return Ok(None);
+    ) -> Result<Received<'a>, Error> {
+        let Some(wait) = left(deadline) else {
+            return Ok(Received::Nothing);
         };
-        if n > MAX_DATAGRAM {
-            return Ok(None);
-        }
-        let Some(station) = self.station else {
-            return Ok(match wire::local_payload(&buf[..n]) {
-                Ok((apdu, false)) => Some(apdu),
-                _ => None,
-            });
+        self.udp.set_read_timeout(Some(wait))?;
+        let n = match self.udp.recv(buf) {
+            Ok(n) => n,
+            Err(e) if transient(&e) => return Ok(Received::Nothing),
+            Err(e) => return Err(e.into()),
         };
-        let Ok(Bvll::OriginalUnicastNpdu(raw)) = codec::decode(&buf[..n]) else {
-            return Ok(None);
+        Ok(self.accept(&buf[..n]))
+    }
+    fn accept<'a>(&self, frame: &'a [u8]) -> Received<'a> {
+        let Ok(Bvll::OriginalUnicastNpdu(raw)) = bacnet_bip_codec::decode(frame) else {
+            return Received::Nothing;
         };
         let Ok(npdu) = Npdu::decode(raw) else {
-            return Ok(None);
+            return Received::Nothing;
         };
-        Ok((npdu.message_type.is_none()
-            && npdu.destination.is_none()
-            && npdu.source == Some(station.address())
-            && npdu.payload.len() <= wire::MAX_FRAME - 6)
-            .then_some(npdu.payload))
+        if let (Some(NetworkMessageType::REJECT_MESSAGE_TO_NETWORK), Some(station)) =
+            (npdu.message_type, &self.station)
+            && let [_, hi, lo, ..] = npdu.payload
+            && u16::from_be_bytes([*hi, *lo]) == station.network()
+        {
+            return Received::NoRoute;
+        }
+        let expected = self.station.as_ref().map(RemoteStation::address);
+        if npdu.message_type.is_some() || npdu.destination.is_some() || npdu.source != expected {
+            return Received::Nothing;
+        }
+        Received::Apdu(npdu.payload)
     }
 }

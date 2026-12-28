@@ -644,37 +644,12 @@ pre code {
     font-size: 1.75rem;
   }
 }
-.priority-lab:not([hidden]) {
-  display: grid;
-  grid-template-columns: 3fr 2fr;
-  gap: 1rem;
-  align-items: stretch;
-  margin: 1.5rem 0;
-}
-.priority-lab fieldset {
-  margin: 0;
-  border: 1px solid #bacbd0;
-  border-radius: 0.45rem;
-  padding: 0.75rem 1rem 1rem;
-  min-width: 0;
-}
-.priority-lab legend {
-  font-weight: 650;
-}
 .priority-choice {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
   margin-top: 0.55rem;
-}
-.priority-lab select {
-  font: inherit;
-  padding: 0.45rem;
-  border: 1px solid #70888f;
-  border-radius: 0.3rem;
-  background: white;
-  color: #102c36;
 }
 .priority-result {
   display: flex;
@@ -691,47 +666,9 @@ pre code {
   line-height: 1.25;
 }
 @media (max-width: 37rem) {
-  .priority-lab:not([hidden]) {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 
-.batch-builder {
-  border: 1px solid #bacbd0;
-  border-radius: 0.45rem;
-  min-width: 0;
-  margin: 1.5rem 0;
-  padding: 0.75rem 1rem 1rem;
-}
-.batch-builder legend,
-.batch-builder label[for] {
-  font-weight: 650;
-}
-.batch-builder label {
-  display: block;
-  padding: 0.25rem 0;
-}
-.batch-builder input {
-  accent-color: #075c64;
-}
-.batch-builder textarea {
-  width: 100%;
-  resize: vertical;
-  padding: 0.75rem;
-  font:
-    0.95rem/1.5 "IBM Plex Mono",
-    ui-monospace,
-    monospace;
-  border: 1px solid #70888f;
-  border-radius: 0.35rem;
-  color: #102c36;
-}
 
-.batch-builder .peer-limits {
-  border-top: 1px solid #bacbd0;
-  margin-top: 0.5rem;
-  padding-top: 0.75rem;
-}
 
 .watch-case {
   border-top: 1px solid #bacbd0;

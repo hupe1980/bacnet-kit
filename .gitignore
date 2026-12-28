@@ -5,5 +5,7 @@
 /specs/
 /.specify/
 /.agents/skills/speckit-*/
+/.claude/skills/speckit-*/
+/FEEDBACK_*.md
 /site/public/
 /checks/cortex-m4/target/

@@ -1,517 +1,712 @@
+//! Command line interface.
+mod cli {
+    pub mod args;
+    pub mod mstp;
+    pub mod output;
+    #[cfg(feature = "sc-pki")]
+    pub mod sc;
+    pub mod simulator;
+}
+
 use bacnet_kit::{
-    DEFAULT_UDP_PORT, Device, ObjectIdentifier, ObjectType, PropertyIdentifier as Prop,
-    ReadPropertyRequest,
+    ObjectIdentifier, PropertyIdentifier as Prop, PropertyRef, Value,
     client::{
-        Client, ForeignEvent, ForeignListener, Reading, RegistrationEvent, RemoteStation, Sample,
-        WatchEvent, WatchOptions, WatchTrigger,
+        Client, Discovery, Error, FileContent, Found, Options, Point, Reading, Source, WatchEvent,
+        WatchOptions, discover,
     },
-    commands::{Command, CommandSlots},
-    wire::MAX_FRAME,
+    object_name, parse_object,
 };
+use clap::Parser;
+use cli::{
+    args::{Cli, Command, Common, Reference, Target, ValueKind},
+    output::{self, Output, clean},
+    simulator,
+};
+use serde_json::json;
 use std::{
-    error::Error,
+    fs::OpenOptions,
     io::{self, Write},
-    net::{Ipv4Addr, SocketAddrV4, UdpSocket},
+    net::{Ipv4Addr, UdpSocket},
+    path::Path,
     process::ExitCode,
-    thread,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
-#[path = "bin_support/cli.rs"]
-mod cli;
-use cli::{Cli, Operation, PropertyRef};
-
-#[path = "bin_support/mstp.rs"]
-mod mstp;
-#[path = "bin_support/pics.rs"]
-mod pics;
-#[cfg(feature = "sc-pki")]
-#[path = "bin_support/sc_check.rs"]
-mod sc_check;
+/// A failed command: exit status and message.
+#[derive(Debug)]
+pub struct Failure {
+    status: u8,
+    /// Empty if the output already shows the failure.
+    text: String,
+}
+type Outcome<T> = Result<T, Failure>;
+impl Failure {
+    fn new(status: u8, text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self { status, text }
+    }
+    fn local(text: impl Into<String>) -> Self {
+        Self::new(1, text)
+    }
+    fn usage(text: impl Into<String>) -> Self {
+        Self::new(2, text)
+    }
+}
+impl From<Error> for Failure {
+    fn from(e: Error) -> Self {
+        let status = match &e {
+            Error::Refused(_) => 3,
+            Error::Timeout | Error::NoRoute => 4,
+            Error::Io(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                return Self::new(4, "nothing listens at that address and port");
+            }
+            Error::OutcomeUnknown => 5,
+            _ => 1,
+        };
+        Self::new(status, e.to_string())
+    }
+}
+impl From<io::Error> for Failure {
+    fn from(e: io::Error) -> Self {
+        Self::local(e.to_string())
+    }
+}
+impl From<String> for Failure {
+    fn from(text: String) -> Self {
+        Self::local(text)
+    }
+}
 #[cfg(feature = "sc-node")]
-#[path = "bin_support/sc_read.rs"]
-mod sc_read;
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const TIMEOUT: Duration = Duration::from_secs(3);
-const DEFAULT_BIND: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, DEFAULT_UDP_PORT);
+impl From<bacnet_kit::sc_node::ReadError> for Failure {
+    fn from(e: bacnet_kit::sc_node::ReadError) -> Self {
+        use bacnet_kit::sc_node::{Failure as Hub, Stage};
+        let status = match e.failover.as_ref().unwrap_or(&e.primary) {
+            Hub::Link(Stage::Configuration) => 2,
+            Hub::Application(Error::Refused(_)) => 3,
+            Hub::Link(_) | Hub::Deadline(_) => 4,
+            _ => 1,
+        };
+        Self::new(status, e.to_string())
+    }
+}
+
 fn main() -> ExitCode {
-    let result = match Cli::parse_command() {
-        Some(command) => run(command),
-        None => Cli::help(),
-    };
-    match result {
+    let cli = Cli::parse();
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("bacnet-kit: {e}");
-            ExitCode::FAILURE
+        Err(failure) => {
+            if !failure.text.is_empty() {
+                let _ = writeln!(io::stderr(), "bacnet-kit: {}", failure.text);
+            }
+            failure.status.into()
         }
     }
 }
 
-fn status_text(flags: bacnet_kit::client::StatusFlags) -> String {
-    let names = [
-        (flags.in_alarm, "in-alarm"),
-        (flags.fault, "fault"),
-        (flags.overridden, "overridden"),
-        (flags.out_of_service, "out-of-service"),
-    ];
-    let active: Vec<_> = names
-        .iter()
-        .filter(|(on, _)| *on)
-        .map(|(_, name)| *name)
-        .collect();
-    if active.is_empty() {
-        "normal".into()
-    } else {
-        active.join(", ")
+fn run(cli: Cli) -> Outcome<()> {
+    let common = &cli.common;
+    let out = &Output::new(common.json);
+    match cli.command {
+        Command::Discover {
+            address,
+            range,
+            wait,
+            global,
+            bbmd,
+        } => find(
+            &Discovery {
+                interface: common.interface,
+                target: address,
+                bbmd,
+                range,
+                global,
+                wait,
+            },
+            out,
+        ),
+        Command::Inspect {
+            target,
+            values,
+            max,
+        } => inspect(&mut connect(target, common)?, values, max, out),
+        Command::Read { target, references } => {
+            read(&mut connect(target, common)?, &references, out)
+        }
+        Command::Write {
+            target,
+            reference,
+            value,
+            priority,
+            kind,
+        } => write(
+            &mut connect(target, common)?,
+            reference,
+            &value,
+            priority,
+            kind,
+            out,
+        ),
+        Command::Watch {
+            target,
+            object,
+            seconds,
+            confirmed,
+            lease,
+            interval,
+        } => {
+            let options = WatchOptions {
+                confirmed,
+                lease,
+                interval,
+            };
+            watch(connect(target, common)?, object, options, seconds, out)
+        }
+        Command::Trend { target, log, last } => {
+            let trend = connect(target, common)?.trend(log, last)?;
+            for record in &trend.records {
+                out.row(
+                    || output::record_text(record),
+                    || output::record_json(record),
+                )?;
+            }
+            if trend.moved {
+                eprintln!("bacnet-kit: the device logged meanwhile; records may be missing");
+            }
+            Ok(())
+        }
+        Command::Alarms { target, max } => {
+            let alarms = connect(target, common)?.alarms(max)?;
+            for alarm in &alarms {
+                out.row(|| output::alarm_text(alarm), || output::alarm_json(alarm))?;
+            }
+            if alarms.is_empty() {
+                out.note("No active or unacknowledged alarms")?;
+            }
+            Ok(())
+        }
+        Command::File {
+            target,
+            file,
+            output,
+            max_bytes,
+        } => download(target, common, file, &output, max_bytes, out),
+        Command::Serve {
+            bind,
+            instance,
+            writable,
+            fault,
+        } => {
+            let socket = UdpSocket::bind(bind)
+                .map_err(|e| Failure::local(format!("cannot listen on {bind}: {e}")))?;
+            let address = socket.local_addr()?;
+            out.row(
+                || format!("Device {instance} listens on {address}. Stop with Ctrl-C."),
+                || json!({"instance": instance, "address": address.to_string()}),
+            )?;
+            let settings = simulator::Settings { instance, fault };
+            let allow = |command: &bacnet_kit::device::Command| {
+                let object = object_name(command.object);
+                let verdict = if writable { "accepted" } else { "refused" };
+                eprintln!(
+                    "{verdict} {:?} for {object} at priority {} from {}",
+                    command.value, command.priority, command.sender
+                );
+                writable
+            };
+            simulator::run(&socket, &settings, allow, || false)
+                .map_err(|e| Failure::local(e.to_string()))
+        }
+        Command::Demo => demo(out),
+        Command::MstpFrame(input) => cli::mstp::run(input, out),
+        #[cfg(feature = "sc-pki")]
+        Command::ScCheck { files, min_days } => cli::sc::check_files(files, min_days, out),
+        #[cfg(feature = "sc-node")]
+        Command::ScRead(args) => cli::sc::read_property(args, common.timeout, out),
     }
 }
-fn unit_text(unit: u32) -> String {
-    match unit {
-        62 => "°C".into(),
-        64 => "°F".into(),
-        n => bacnet_types::enums::EngineeringUnits::from_raw(n)
-            .name()
-            .map(|name| name.to_ascii_lowercase().replace('_', " "))
-            .unwrap_or_else(|| format!("unit {n}")),
-    }
-}
-fn output(instance: u32, s: Sample) {
-    let unit = unit_text(s.unit);
-    println!(
-        "Analog Input {instance}   {} {unit}\nStatus           {}",
-        s.value,
-        status_text(s.flags)
-    );
-}
-fn serve_one(
-    socket: &UdpSocket,
-    device: &Device,
-    slots: Option<&mut CommandSlots>,
-    buf: &mut [u8],
-    out: &mut [u8],
-    deliver: impl FnOnce(&[u8]) -> bool,
-) -> io::Result<()> {
-    let (n, addr) = socket.recv_from(buf)?;
-    let response = match slots {
-        Some(slots) => device.respond_with_commands(&buf[..n], out, slots, |c| {
-            addr.ip().is_loopback() && matches!(c.priority(), 8 | 16)
-        }),
-        None => device.respond(&buf[..n], out),
+
+fn connect(target: Target, common: &Common) -> Outcome<Client> {
+    let (peer, station) = match target {
+        Target::Address { peer, station } => (peer, station),
+        Target::Instance(instance) => {
+            let found = discover(&Discovery {
+                interface: common.interface,
+                range: Some((instance, instance)),
+                wait: common.timeout.unwrap_or(Duration::from_secs(2)),
+                ..Default::default()
+            })?;
+            let device = the_only(instance, &found.devices)?;
+            (device.address, device.station)
+        }
     };
-    if let Ok(Some(len)) = response
-        && deliver(&out[..len])
-    {
-        socket.send_to(&out[..len], addr)?;
+    let defaults = Options::default();
+    Ok(Client::connect(
+        peer,
+        Options {
+            interface: common.interface,
+            station,
+            timeout: common.timeout.unwrap_or(defaults.timeout),
+            retries: common.retries,
+            ..defaults
+        },
+    )?)
+}
+
+/// The device that claims this instance, if exactly one does.
+fn the_only(instance: u32, found: &[Found]) -> Outcome<&Found> {
+    match found {
+        [device] => Ok(device),
+        [] => Err(Failure::new(
+            4,
+            format!(
+                "device {instance} did not answer on the local network; give its address, or run: bacnet-kit discover --global"
+            ),
+        )),
+        several => {
+            let claims: Vec<_> = several.iter().map(output::found_target).collect();
+            Err(Failure::local(format!(
+                "device {instance} exists more than once ({}); give the address instead",
+                claims.join(", ")
+            )))
+        }
+    }
+}
+
+fn find(options: &Discovery, out: &Output) -> Outcome<()> {
+    let found = discover(options)?;
+    let targets: Vec<_> = found.devices.iter().map(output::found_target).collect();
+    let width = targets.iter().map(String::len).max().unwrap_or(0).max(6);
+    if !found.devices.is_empty() {
+        out.note(format_args!("INSTANCE  {:width$}  VENDOR", "TARGET"))?;
+    }
+    for (device, target) in found.devices.iter().zip(&targets) {
+        out.row(
+            || {
+                let mark = if device.duplicate {
+                    "  duplicate instance"
+                } else {
+                    ""
+                };
+                format!(
+                    "{:<8}  {target:width$}  {}{mark}",
+                    device.instance, device.vendor_id
+                )
+            },
+            || output::found_json(device),
+        )?;
+    }
+    if !found.hears_broadcasts {
+        eprintln!(
+            "bacnet-kit: another program uses UDP port 47808; devices that only broadcast their answer are missing"
+        );
+    }
+    if found.devices.is_empty() {
+        return Err(Failure::new(4, "no device answered"));
     }
     Ok(())
 }
-#[derive(Clone, Copy)]
-enum Demo {
-    Temperature,
-    Pics { commands: bool },
-    Batch,
-    Commands { lose_ack: bool },
-}
 
-fn write_ack(frame: &[u8], invoke: u8) -> bool {
-    frame == [0x81, 10, 0, 9, 1, 0, 0x20, invoke, 15]
-}
-
-fn demo(mode: Demo) -> Result<()> {
-    let commands = matches!(mode, Demo::Commands { .. } | Demo::Pics { commands: true });
-    let lose_ack = matches!(mode, Demo::Commands { lose_ack: true });
-    with_fixture(commands, lose_ack, |peer| match mode {
-        Demo::Pics { commands } => {
-            let report = pics::worksheet(&mut Client::connect(peer, TIMEOUT)?, commands)?;
-            io::stdout().lock().write_all(report.as_bytes())?;
-            Ok(())
-        }
-        Demo::Batch => batch(
-            Client::connect(peer, TIMEOUT)?,
-            &[
-                "analog-input:1/present-value".parse()?,
-                "analog-input:1/description".parse()?,
-                "device:123/object-list/0".parse()?,
-            ],
-            None,
-        )
-        .and_then(|failed| {
-            if failed == 1 {
-                Ok(())
-            } else {
-                Err("unexpected fixture results".into())
+fn inspect(client: &mut Client, values: bool, max: usize, out: &Output) -> Outcome<()> {
+    let device = client.identity()?;
+    out.row(
+        || {
+            let mut lines = vec![format!("Device    {}", device.instance)];
+            for (label, text) in [
+                ("Name", &device.name),
+                ("Vendor", &device.vendor),
+                ("Model", &device.model),
+                ("Firmware", &device.firmware),
+                ("Software", &device.software),
+            ] {
+                if let Some(text) = text {
+                    lines.push(format!("{label:<9} {}", clean(text)));
+                }
             }
-        }),
-        Demo::Commands { lose_ack } => command_trace(peer, lose_ack),
-        Demo::Temperature => Client::connect(peer, TIMEOUT)
-            .and_then(|mut c| c.sample(1))
-            .map(|s| output(1, s))
-            .map_err(Into::into),
+            if let Some(revision) = device.protocol_revision {
+                lines.push(format!("Protocol  revision {revision}"));
+            }
+            lines.join("\n")
+        },
+        || {
+            json!({
+                "device": device.instance,
+                "name": device.name,
+                "vendor_id": device.vendor_id,
+                "vendor": device.vendor,
+                "model": device.model,
+                "firmware": device.firmware,
+                "software": device.software,
+                "protocol_revision": device.protocol_revision,
+            })
+        },
+    )?;
+    let inventory = client.inventory(max)?;
+    out.note(format_args!("Objects   {}\n", inventory.objects.len()))?;
+    if values {
+        let objects: Vec<_> = inventory.objects.iter().map(|o| o.object).collect();
+        // Not every object has a Present_Value, so a refusal is no failure here.
+        for group in objects.chunks(8) {
+            for point in client.points(group)? {
+                out.row(
+                    || match (&point.value, &point.name) {
+                        (Err(_), Some(name)) => {
+                            format!("{}  {}", object_name(point.object), clean(name))
+                        }
+                        _ => output::point_text(&point),
+                    },
+                    || output::point_json(&point),
+                )?;
+            }
+        }
+        return Ok(());
+    }
+    for entry in &inventory.objects {
+        let object = object_name(entry.object);
+        out.row(
+            || match &entry.name {
+                Some(name) => format!("{object}  {}", clean(name)),
+                None => object.clone(),
+            },
+            || json!({"object": object, "object_name": entry.name}),
+        )?;
+    }
+    Ok(())
+}
+
+fn read(client: &mut Client, references: &[Reference], out: &Output) -> Outcome<()> {
+    let mut objects = Vec::new();
+    let mut properties = Vec::new();
+    for reference in references {
+        match reference {
+            Reference::Point(object) => objects.push(*object),
+            Reference::Property(property) => properties.push(*property),
+        }
+    }
+    let mut points = client.points(&objects)?.into_iter();
+    let mut readings = client.read_many(&properties)?.into_iter();
+    let mut refused = false;
+    for reference in references {
+        match reference {
+            Reference::Point(_) => {
+                let Some(point) = points.next() else { break };
+                refused |= point.value.is_err();
+                out.row(|| output::point_text(&point), || output::point_json(&point))?;
+            }
+            Reference::Property(_) => {
+                let Some(reading) = readings.next() else {
+                    break;
+                };
+                refused |= reading.result.is_err();
+                out.row(
+                    || output::reading_text(&reading),
+                    || output::reading_json(&reading),
+                )?;
+            }
+        }
+    }
+    if refused {
+        return Err(Failure::new(3, "the device refused part of the request"));
+    }
+    Ok(())
+}
+
+fn parse_value(text: &str, kind: ValueKind, property: Prop) -> Outcome<Value> {
+    let wrong = || Failure::usage(format!("{text:?} is not a valid {kind:?} value").to_lowercase());
+    Ok(match kind {
+        ValueKind::Boolean => Value::Boolean(text.parse().map_err(|_| wrong())?),
+        ValueKind::Unsigned => Value::Unsigned(text.parse().map_err(|_| wrong())?),
+        ValueKind::Signed => Value::Signed(text.parse().map_err(|_| wrong())?),
+        ValueKind::Real => match text.parse::<f32>() {
+            Ok(v) if v.is_finite() => Value::Real(v),
+            _ => return Err(wrong()),
+        },
+        ValueKind::Double => match text.parse::<f64>() {
+            Ok(v) if v.is_finite() => Value::Double(v),
+            _ => return Err(wrong()),
+        },
+        ValueKind::String => Value::CharacterString(text.into()),
+        ValueKind::Object => Value::ObjectIdentifier(parse_object(text).map_err(|_| wrong())?),
+        ValueKind::Enumerated => match text {
+            "active" | "on" if property == Prop::PRESENT_VALUE => Value::Enumerated(1),
+            "inactive" | "off" if property == Prop::PRESENT_VALUE => Value::Enumerated(0),
+            _ => Value::Enumerated(text.parse().map_err(|_| wrong())?),
+        },
     })
 }
 
-fn with_fixture<T>(
-    commands: bool,
-    lose_ack: bool,
-    run: impl FnOnce(SocketAddrV4) -> Result<T>,
-) -> Result<T> {
-    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
-    let std::net::SocketAddr::V4(peer) = socket.local_addr()? else {
-        unreachable!()
+fn kind_of(value: &Value) -> Option<ValueKind> {
+    Some(match value {
+        Value::Boolean(_) => ValueKind::Boolean,
+        Value::Unsigned(_) => ValueKind::Unsigned,
+        Value::Signed(_) => ValueKind::Signed,
+        Value::Real(_) => ValueKind::Real,
+        Value::Double(_) => ValueKind::Double,
+        Value::CharacterString(_) => ValueKind::String,
+        Value::Enumerated(_) => ValueKind::Enumerated,
+        Value::ObjectIdentifier(_) => ValueKind::Object,
+        _ => return None,
+    })
+}
+
+fn write(
+    client: &mut Client,
+    reference: Reference,
+    text: &str,
+    priority: Option<u8>,
+    kind: Option<ValueKind>,
+    out: &Output,
+) -> Outcome<()> {
+    let reference = match reference {
+        Reference::Point(object) => PropertyRef::new(object, Prop::PRESENT_VALUE),
+        Reference::Property(reference) => reference,
     };
-    socket.set_read_timeout(Some(Duration::from_millis(50)))?;
-    let device = Device::new(123, 0, 21.5)?;
-    let (done, stop) = std::sync::mpsc::channel::<()>();
-    let worker = thread::spawn(move || -> io::Result<()> {
-        let mut buf = [0; MAX_FRAME + 1];
-        let mut out = [0; MAX_FRAME];
-        let mut slots = commands.then(CommandSlots::default);
-        let mut suppress = lose_ack;
-        while matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
-            match serve_one(
-                &socket,
-                &device,
-                slots.as_mut(),
-                &mut buf,
-                &mut out,
-                |reply| {
-                    if suppress && write_ack(reply, 2) {
-                        suppress = false;
-                        return false;
-                    }
-                    true
-                },
-            ) {
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::TimedOut
-                            | io::ErrorKind::WouldBlock
-                            | io::ErrorKind::Interrupted
-                    ) => {}
-                r => r?,
-            }
+    let present_value = reference.property == Prop::PRESENT_VALUE && reference.index.is_none();
+    if present_value && priority.is_none() && client.is_commandable(reference.object)? {
+        return Err(Failure::usage(
+            "this point has priorities; choose one with --priority (8 is the manual operator, 16 the lowest)",
+        ));
+    }
+    let value = if text == "null" {
+        if priority.is_none() {
+            return Err(Failure::usage(
+                "null releases a priority; name it with --priority",
+            ));
         }
-        Ok(())
-    });
-    let result = run(peer);
-    drop(done);
-    worker.join().map_err(|_| "simulator thread failed")??;
-    result
-}
-fn run(command: Operation) -> Result<()> {
-    match command {
-        #[cfg(feature = "sc-node")]
-        Operation::ScRead(args) => sc_read::run(args),
-        #[cfg(feature = "sc-pki")]
-        Operation::ScCheck { files, min_days } => sc_check::run(files, min_days),
-        Operation::MstpFrame(input) => mstp::run(input),
-        Operation::Pics { commands } => demo(Demo::Pics { commands }),
-        Operation::Demo => demo(Demo::Temperature),
-        Operation::BatchDemo => demo(Demo::Batch),
-        Operation::Batch {
-            target,
-            references,
-            device,
-        } => {
-            let failed = batch(target.connect()?, &references, device)?;
-            if failed > 0 {
-                return Err(
-                    format!("{failed} of {} property reads failed", references.len()).into(),
-                );
-            }
-            Ok(())
-        }
-        Operation::CommandDemo { lose_ack } => demo(Demo::Commands { lose_ack }),
-        Operation::Watch {
-            target,
-            device,
-            input,
-            confirmed,
-            seconds,
-            max_age,
-            lease,
-        } => watch(
-            target.connect()?,
-            device,
-            input,
-            WatchOptions {
-                confirmed,
-                max_age: Duration::from_secs(max_age.into()),
-                lease_seconds: lease,
-            },
-            seconds,
-        ),
-        Operation::Foreign { bbmd, ttl, seconds } => foreign(bbmd, ttl, seconds),
-        Operation::Inspect { target, device } => {
-            let mut client = target.connect()?;
-            let data = match device {
-                Some(instance) => client.inventory_of(instance)?,
-                None => client.inventory()?,
+        Value::Null
+    } else {
+        let kind = match kind {
+            Some(kind) => kind,
+            None => kind_of(&client.read(reference)?).ok_or_else(|| {
+                Failure::usage("the current value does not tell the data type; use --type")
+            })?,
+        };
+        parse_value(text, kind, reference.property)?
+    };
+    let Some(priority) = priority.filter(|_| present_value) else {
+        client.write(reference, &value, priority)?;
+        let result = client.read(reference).map_err(|e| {
+            let status = Failure::from(e);
+            Failure::new(
+                status.status,
+                format!("written, but the check failed: {}", status.text),
+            )
+        })?;
+        let reading = Reading {
+            reference,
+            result: Ok(result),
+        };
+        out.row(
+            || output::reading_text(&reading),
+            || output::reading_json(&reading),
+        )?;
+        return Ok(());
+    };
+    let report = client.command(reference.object, priority, &value)?;
+    let shown = |v: &Option<Value>| match v {
+        Some(Value::Null) => "released".to_owned(),
+        Some(v) => v
+            .display(reference.object.object_type(), Prop::PRESENT_VALUE)
+            .to_string(),
+        None => "unknown (cannot be read)".to_owned(),
+    };
+    out.row(
+        || {
+            let held = match (&value, &report.effective) {
+                (Value::Null, _) | (_, None) => "",
+                (sent, Some(now)) if sent == now => "",
+                _ => "  (another priority or the device decides)",
             };
-            println!(
-                "Device {}   ·   {} objects",
-                data.device.instance_number(),
-                data.objects.len()
-            );
-            for id in data.objects {
-                println!("  {} {}", id.object_type(), id.instance_number())
-            }
-            Ok(())
-        }
-        Operation::Read { target, instance } => {
-            output(instance, target.connect()?.sample(instance)?);
-            Ok(())
-        }
-        Operation::Serve {
-            bind: addr,
-            fault,
-            commands,
-        } => {
-            if commands && !addr.ip().is_loopback() {
-                return Err("--commands requires a loopback IPv4 address".into());
-            }
-            let socket = UdpSocket::bind(addr)?;
-            let mut slots = commands.then(CommandSlots::default);
-            let mut device = Device::new(123, 0, 21.5)?;
-            device.set_fault(fault);
-            println!("Serving Device 123 on {}", socket.local_addr()?);
-            if commands {
-                println!("Analog Value 1 enabled · accepted priorities 8 and 16");
-            }
-            io::stdout().flush()?;
-            let mut buf = [0; MAX_FRAME + 1];
-            let mut out = [0; MAX_FRAME];
-            loop {
-                if let Err(e) =
-                    serve_one(&socket, &device, slots.as_mut(), &mut buf, &mut out, |_| {
-                        true
-                    })
-                    && e.kind() != io::ErrorKind::Interrupted
-                {
-                    return Err(e.into());
-                }
-            }
-        }
-    }
-}
-
-// Keep readback on a separate socket from the supervised write.
-fn command_trace(peer: SocketAddrV4, lose_ack: bool) -> Result<()> {
-    use bacnet_encoding::primitives::ApplicationValueRef as Value;
-    let writer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
-    writer.connect(peer)?;
-
-    let mut reader = Client::connect(peer, TIMEOUT)?;
-    let point = ObjectIdentifier::new(ObjectType::ANALOG_VALUE, 1)?;
-    println!("Analog Value 1 · simulated setpoint\nPriority  Action       Slot      Effective");
-    for (invoke, (priority, value)) in [
-        (16, Some(19.)),
-        (8, Some(22.)),
-        (16, Some(18.)),
-        (8, None),
-        (16, None),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let command = Command::new(priority, value)
-            .map_err(|code| format!("invalid fixture command ({code})"))?;
-        let mut buf = [0; MAX_FRAME + 1];
-        let n = command.encode(invoke as u8, &mut buf)?;
-        let expected_loss = lose_ack && invoke == 2;
-        writer.set_read_timeout(Some(if expected_loss {
-            Duration::from_millis(250)
-        } else {
-            TIMEOUT
-        }))?;
-        writer.send(&buf[..n])?;
-        let acknowledged = match writer.recv(&mut buf) {
-            Ok(n) if write_ack(&buf[..n], invoke as u8) => true,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                false
-            }
-            Ok(_) => return Err("unexpected response to fixture command".into()),
-            Err(e) => return Err(e.into()),
-        };
-        let slot = reader.read(point, Prop::PRIORITY_ARRAY, Some(priority.into()))?;
-        let display = match slot.scalar()? {
-            Value::Null => "NULL".to_owned(),
-            Value::Real(v) => format!("{v} °C"),
-            _ => return Err("invalid priority slot readback".into()),
-        };
-        let reading = reader.read(point, Prop::PRESENT_VALUE, None)?;
-        let Value::Real(effective) = reading.scalar()? else {
-            return Err("invalid effective value readback".into());
-        };
-        let action = if value.is_some() { "Set" } else { "Relinquish" };
-        println!("{priority:>8}  {action:<11}  {display:<8}  {effective} °C");
-        if !acknowledged {
-            println!("          ACK missing · slot and effective value read back without retry");
-            if !expected_loss {
-                return Err("write outcome unknown after acknowledgement timeout".into());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn foreign(bbmd: SocketAddrV4, ttl: u16, seconds: u32) -> Result<()> {
-    let mut listener = ForeignListener::bind(Ipv4Addr::UNSPECIFIED, bbmd, ttl)?;
-    println!("BBMD          {bbmd}  ·  {ttl} s TTL");
-    let end = Instant::now() + Duration::from_secs(seconds.into());
-    while let Some(event) = listener.next_until(end)? {
-        match event {
-            ForeignEvent::Registration(state) => match state {
-                RegistrationEvent::Registered { .. } => println!("Registered"),
-                RegistrationEvent::Renewed { .. } => println!("Renewed"),
-                RegistrationEvent::Lapsed => println!("Expired"),
-                RegistrationEvent::Unanswered => println!("Registration unanswered"),
-                RegistrationEvent::Refused { code } => {
-                    println!("Registration refused  {:#06x}", code.to_raw())
-                }
-                _ => {}
-            },
-            ForeignEvent::Announcement(a) => {
-                print!(
-                    "Device {}  ·  origin {}",
-                    a.device.object_identifier.instance_number(),
-                    a.origin
-                );
-                if let Some(station) = a.station {
-                    print!("  ·  station {station}");
-                }
-                println!();
-            }
-        }
-    }
-    if !listener.registered() {
-        return Err("observation ended without a live BBMD registration".into());
+            format!(
+                "{}\nAcknowledged  {}\nPriority {priority:<4} {}\nEffective     {}{held}",
+                object_name(reference.object),
+                if report.acknowledged { "yes" } else { "no" },
+                shown(&report.slot),
+                shown(&report.effective),
+            )
+        },
+        || {
+            json!({
+                "object": object_name(reference.object),
+                "acknowledged": report.acknowledged,
+                "priority": priority,
+                "slot": report.slot.as_ref().map(output::value_json),
+                "slot_known": report.slot.is_some(),
+                "effective": report.effective.as_ref().map(output::value_json),
+            })
+        },
+    )?;
+    if !report.acknowledged {
+        return Err(Error::OutcomeUnknown.into());
     }
     Ok(())
 }
 
 fn watch(
     client: Client,
-    device: u32,
-    input: u32,
+    object: ObjectIdentifier,
     options: WatchOptions,
-    seconds: u32,
-) -> Result<()> {
-    let mut watch = client.watch(device, input, options)?;
-    let end = Instant::now() + Duration::from_secs(seconds.into());
-    let show = |cause: &str, s: &Sample, gap: bool| {
-        println!(
-            "{cause:<13} {} {}  {}{}",
-            s.value,
-            unit_text(s.unit),
-            status_text(s.flags),
-            if gap { "  · history gap" } else { "" }
-        );
-    };
-    show("Baseline", watch.latest(), false);
-    let mut last_read_failed = false;
-    let result = (|| -> Result<()> {
-        while let Some(event) = watch.next_until(end)? {
-            match event {
-                WatchEvent::Subscribed => {
-                    println!("Subscribed    {} s lease", options.lease_seconds)
-                }
-                WatchEvent::Observation {
-                    trigger,
-                    sample,
-                    gap,
-                } => {
-                    let cause = match trigger {
-                        WatchTrigger::Verification => "Verification",
-                        WatchTrigger::Notification => "Notification",
-                    };
-                    show(cause, &sample, gap);
-                    last_read_failed = false;
-                }
-                WatchEvent::SubscriptionFailed(error) => {
-                    eprintln!("COV unavailable · {error} · verification continues")
-                }
-                WatchEvent::VerificationFailed(error) => {
-                    last_read_failed = true;
-                    eprintln!(
-                        "Readback failed · {error} · last good observation is {:.1} s old",
-                        watch.latest().observed_at.elapsed().as_secs_f64()
-                    );
-                }
+    limit: Option<Duration>,
+    out: &Output,
+) -> Outcome<()> {
+    let mut watch = client.watch(object, options)?;
+    let started = Instant::now();
+    let mut last = None;
+    let mut reading_failed = None;
+    loop {
+        let end = match limit {
+            Some(limit) => started + limit,
+            None => Instant::now() + Duration::from_secs(3600),
+        };
+        let Some(event) = watch.next_until(end)? else {
+            if limit.is_some() {
+                break;
             }
+            continue;
+        };
+        let elapsed = (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
+        match event {
+            WatchEvent::Value {
+                source,
+                value,
+                status,
+            } => {
+                reading_failed = None;
+                let source = match source {
+                    Source::Notification => "notification",
+                    Source::Read => "read",
+                };
+                let current = Some((value.clone(), status));
+                if current == last {
+                    continue;
+                }
+                last = current;
+                out.row(
+                    || {
+                        format!(
+                            "{elapsed:>9.3}s  {}{}",
+                            value.display(object.object_type(), Prop::PRESENT_VALUE),
+                            output::flags_text(status)
+                        )
+                    },
+                    || output::change_json(source, object.object_type(), &value, status, elapsed),
+                )?;
+            }
+            WatchEvent::SubscriptionFailed(e) => {
+                eprintln!(
+                    "bacnet-kit: no change notifications ({e}); reading every {} s instead",
+                    options.interval.as_secs_f64()
+                );
+            }
+            WatchEvent::ReadFailed(e) => {
+                let failure = Failure::from(e);
+                // A point that was never readable will not become so.
+                if last.is_none() {
+                    watch.cancel();
+                    return Err(failure);
+                }
+                out.row(
+                    || format!("{elapsed:>9.3}s  read failed: {}", failure.text),
+                    || json!({"event": "read_failed", "elapsed": elapsed, "error": failure.text}),
+                )?;
+                reading_failed = Some(failure);
+            }
+            _ => {}
         }
-        if last_read_failed || watch.latest().is_stale(Instant::now(), options.max_age) {
-            return Err("watch ended without a fresh verified reading".into());
-        }
-        Ok(())
-    })();
-    let cancelled = watch.cancel();
-    result?;
-    cancelled?;
+    }
+    watch.cancel();
+    reading_failed.map_or(Ok(()), |f| Err(Failure::new(f.status, "")))
+}
+
+fn download(
+    target: Target,
+    common: &Common,
+    file: ObjectIdentifier,
+    path: &Path,
+    max: usize,
+    out: &Output,
+) -> Outcome<()> {
+    let exists = || Failure::local(format!("{} already exists", path.display()));
+    if path.symlink_metadata().is_ok() {
+        return Err(exists());
+    }
+    let (data, records) = match connect(target, common)?.read_file(file, max)? {
+        FileContent::Stream(data) => (data, None),
+        FileContent::Records(records) => (records.concat(), Some(records.len())),
+    };
+    let mut created = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => exists(),
+            _ => Failure::local(format!("cannot create {}: {e}", path.display())),
+        })?;
+    if let Err(e) = created.write_all(&data).and_then(|()| created.sync_all()) {
+        // This call created the file, so a partial one is ours to remove.
+        let _ = std::fs::remove_file(path);
+        return Err(Failure::local(format!(
+            "cannot write {}: {e}",
+            path.display()
+        )));
+    }
+    out.row(
+        || format!("{} octets saved to {}", data.len(), path.display()),
+        || {
+            json!({
+                "object": object_name(file),
+                "octets": data.len(),
+                "records": records,
+                "path": path.display().to_string(),
+            })
+        },
+    )?;
     Ok(())
 }
 
-fn batch_value(reading: &Reading, p: Prop) -> String {
-    use bacnet_encoding::primitives::ApplicationValueRef as V;
-    let raw = || format!("tagged bytes {:02x?}", reading.value);
-    match reading.scalar() {
-        Ok(V::Null) => "NULL".into(),
-        Ok(V::Real(v)) => v.to_string(),
-        Ok(V::Double(v)) => v.to_string(),
-        Ok(V::Unsigned(v)) => v.to_string(),
-        Ok(V::Signed(v)) => v.to_string(),
-        Ok(V::Boolean(v)) => v.to_string(),
-        Ok(V::BitString {
-            unused_bits: 4,
-            data: [bits],
-        }) if p == Prop::STATUS_FLAGS => {
-            status_text(bacnet_kit::client::StatusFlags::from_bits(*bits))
-        }
-        Ok(V::Enumerated(v)) if p == Prop::UNITS => {
-            bacnet_types::enums::EngineeringUnits::from_raw(v).to_string()
-        }
-        Ok(V::Enumerated(v)) => v.to_string(),
-        Ok(V::CharacterString(s)) => s.as_str().map(|v| format!("{v:?}")).unwrap_or_else(raw),
-        Ok(V::ObjectIdentifier(v)) => format!("{}:{}", v.object_type(), v.instance_number()),
-        _ => raw(),
-    }
+fn demo(out: &Output) -> Outcome<()> {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    socket.set_read_timeout(Some(Duration::from_millis(50)))?;
+    let std::net::SocketAddr::V4(peer) = socket.local_addr()? else {
+        return Err(Failure::local("expected an IPv4 socket"));
+    };
+    let done = AtomicBool::new(false);
+    let settings = simulator::Settings {
+        instance: 1234,
+        fault: false,
+    };
+    std::thread::scope(|scope| {
+        let device = scope.spawn(|| {
+            let stop = || done.load(Ordering::Relaxed);
+            simulator::run(&socket, &settings, |_| true, stop).map_err(|e| e.to_string())
+        });
+        let result = demo_client(peer, out);
+        done.store(true, Ordering::Relaxed);
+        device
+            .join()
+            .map_err(|_| Failure::local("the simulated device stopped"))??;
+        result
+    })
 }
 
-fn batch(mut client: Client, references: &[PropertyRef], device: Option<u32>) -> Result<usize> {
-    let refs: Vec<_> = references.iter().map(|r| r.request.clone()).collect();
-    if let Some(instance) = device {
-        client.negotiate(instance)?;
+fn demo_client(peer: std::net::SocketAddrV4, out: &Output) -> Outcome<()> {
+    let mut client = Client::connect(peer, Options::default())?;
+    let show = |point: &Point| out.row(|| output::point_text(point), || output::point_json(point));
+    let setpoint = parse_object("av:1")?;
+    out.note("A simulated device on this host:\n")?;
+    let inventory = client.inventory(100)?;
+    let objects: Vec<_> = inventory.objects.iter().skip(1).map(|o| o.object).collect();
+    for point in client.points(&objects)? {
+        show(&point)?;
     }
-    let rows = client.read_multiple(&refs)?;
-    let mut failed = 0;
-    for (reference, row) in references.iter().zip(rows) {
-        let name = &reference.label;
-        match row.outcome {
-            Ok(reading) => println!(
-                "{name}  {}",
-                batch_value(&reading, row.reference.property_identifier)
-            ),
-            Err(error) => {
-                failed += 1;
-                let reason = u16::try_from(error.code)
-                    .ok()
-                    .and_then(|v| bacnet_types::enums::ErrorCode::from_raw(v).name())
-                    .unwrap_or("PROPERTY_ERROR");
-                println!(
-                    "{name}  {reason} (class {}, code {})",
-                    error.class, error.code
-                );
-            }
-        }
-    }
-    Ok(failed)
+    out.note("\nCommand the setpoint to 23.5 at priority 8:\n")?;
+    client.command(setpoint, 8, &Value::Real(23.5))?;
+    show(&client.point(setpoint)?)?;
+    out.note("\nRelease priority 8:\n")?;
+    client.command(setpoint, 8, &Value::Null)?;
+    show(&client.point(setpoint)?)?;
+    out.note("\nTry it yourself: run `bacnet-kit serve --writable` and, in another terminal,\n`bacnet-kit inspect 127.0.0.1 --values`.")?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -519,21 +714,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn batch_strings_escape_terminal_controls() {
-        // 003-batch-reads/SR-003
-        let object = ObjectIdentifier::new(ObjectType::DEVICE, 123).unwrap();
-        let value = vec![0x75, 5, 0, b'a', 27, b'\n', b'b'];
-        let shown = batch_value(&Reading { object, value }, Prop::OBJECT_NAME);
-        assert_eq!(shown, r#""a\u{1b}\nb""#);
-    }
-    #[test]
-    fn default_fixture_binds_loopback() {
-        // 001-commissioning/SR-004
-        assert_eq!(
-            DEFAULT_BIND,
-            "127.0.0.1:47808".parse::<SocketAddrV4>().unwrap()
-        );
-        let socket = UdpSocket::bind((*DEFAULT_BIND.ip(), 0)).unwrap();
-        assert!(socket.local_addr().unwrap().ip().is_loopback());
+    fn an_instance_claimed_twice_is_not_a_target() {
+        let found = |address: &str| Found {
+            instance: 7,
+            address: address.parse().unwrap(),
+            station: None,
+            vendor_id: 0,
+            max_apdu: 1476,
+            segmentation: bacnet_kit::client::Segmentation::NO_SEGMENTATION,
+            duplicate: true,
+        };
+        let two = [found("192.0.2.1:47808"), found("192.0.2.2:47809")];
+        assert_eq!(the_only(7, &two[..1]).unwrap().address, two[0].address);
+        let refused = the_only(7, &two).unwrap_err();
+        assert_eq!(refused.status, 1);
+        assert!(refused.text.contains("(192.0.2.1, 192.0.2.2:47809)"));
+        assert_eq!(the_only(7, &[]).unwrap_err().status, 4);
     }
 }

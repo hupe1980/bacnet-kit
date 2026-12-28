@@ -6,6 +6,7 @@
 
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -159,7 +160,6 @@ class Credentials(unittest.TestCase):
             self.assertIn(failure, proc.stderr)
         return proc.stdout
 
-    # 007-sc-credentials/SR-001
     def test_direct_identity(self):
         subprocess.run(
             [
@@ -202,7 +202,6 @@ class Credentials(unittest.TestCase):
         self.install(self.old_ca, self.old_ca)
         self.check(failure="signing leaf")
 
-    # 007-sc-credentials/SR-002
     def test_rollover(self):
         second = self.request("replacement")
         replacement = issue(
@@ -245,7 +244,6 @@ class Credentials(unittest.TestCase):
             self.check(failure="certificate is outside")
         self.assertEqual((self.stage / "node.key").read_bytes(), self.key_bytes)
 
-    # 007-sc-credentials/SR-002
     def test_revocation(self):
         self.assertIn("unknown (no CRL supplied)", self.check())
         for signer, start, end, revoked, failure in (
@@ -283,7 +281,6 @@ class Credentials(unittest.TestCase):
             if failure is None:
                 self.assertIn("checked against supplied CRL", output)
 
-    # 007-sc-credentials/SR-003
     def test_input_boundaries(self):
         leaf = self.leaf.public_bytes(PEM)
         for content in (
@@ -305,12 +302,13 @@ class Credentials(unittest.TestCase):
             self.check(key_file="bad.key", failure=message)
         self.check(key_file=".", failure="regular file")
         if hasattr(os, "mkfifo"):
-            native_key = PRIVATE_LABEL.encode() + b"\xff"
-            os.link(
-                self.stage / "node.key",
-                os.path.join(os.fsencode(self.stage), native_key),
-            )
-            self.check(key_file=native_key)
+            if sys.platform == "linux":  # APFS accepts only UTF-8 names.
+                name = PRIVATE_LABEL.encode() + b"\xff"
+                os.link(
+                    self.stage / "node.key",
+                    os.path.join(os.fsencode(self.stage), name),
+                )
+                self.check(key_file=name)
             os.mkfifo(self.stage / "pipe.key")
             self.check(key_file="pipe.key", failure="regular file")
         self.check("--min-days", "-1", failure="Usage:")

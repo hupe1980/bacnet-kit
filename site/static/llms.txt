@@ -1,0 +1,26 @@
+# bacnet-kit
+
+> Open-source BACnet command line tool and Rust library. It finds, reads and commands devices over BACnet/IP, and turns firmware into a BACnet device. License: MIT or Apache-2.0.
+
+Install: `brew install hupe1980/tap/bacnet-kit` or `cargo install bacnet-kit --locked --features sc-node`. Try it without a device: `bacnet-kit demo`.
+
+Limits: no BACnet/IPv6, no serial MS/TP driver, only single reads over BACnet/SC, no certification.
+
+## Guides
+
+- [Read a BACnet device](https://hupe1980.github.io/bacnet-kit/docs/start/): Install bacnet-kit, find BACnet devices on the network, list their objects and read values with unit and status.
+- [Write a BACnet point](https://hupe1980.github.io/bacnet-kit/docs/command/): Command a BACnet point at a priority, see which value is effective, and release the priority slot with null.
+- [Watch BACnet values (COV)](https://hupe1980.github.io/bacnet-kit/docs/watch/): Subscribe to change of value (COV) on a BACnet point from the terminal, with timed reads as a fallback.
+- [Trend logs, alarms and files](https://hupe1980.github.io/bacnet-kit/docs/records/): Download BACnet trend logs, list active alarms and save file objects from the terminal.
+- [BACnet in scripts: JSON](https://hupe1980.github.io/bacnet-kit/docs/scripts/): Read BACnet from shell scripts: one JSON object per line, distinct exit statuses, and CSV with jq.
+- [BACnet routers and BBMDs](https://hupe1980.github.io/bacnet-kit/docs/networks/): Find BACnet devices behind routers and on other subnets, and what to check when no device answers.
+- [BACnet Secure Connect (BACnet/SC)](https://hupe1980.github.io/bacnet-kit/docs/secure-connect/): Check BACnet/SC certificates offline and read a property through a primary or failover hub.
+- [Decode an MS/TP frame](https://hupe1980.github.io/bacnet-kit/docs/mstp/): Decode a captured BACnet MS/TP frame from an RS-485 line and check its header and data CRC.
+- [BACnet client in Rust](https://hupe1980.github.io/bacnet-kit/docs/rust/): Read, command and watch BACnet/IP devices from Rust with a blocking client and no async runtime.
+- [BACnet device firmware in Rust](https://hupe1980.github.io/bacnet-kit/docs/device/): Make firmware a BACnet/IP device in no_std Rust, without an allocator, threads or a runtime.
+- [Tested BACnet stacks and limits](https://hupe1980.github.io/bacnet-kit/docs/status/): Results of bacnet-kit against six independent BACnet implementations, and what has not been tested.
+
+## Reference
+
+- [Rust API](https://docs.rs/bacnet-kit)
+- [Source code](https://github.com/hupe1980/bacnet-kit)

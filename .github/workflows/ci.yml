@@ -9,68 +9,105 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  rust:
-    runs-on: ubuntu-latest
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - run: rustup target add thumbv7em-none-eabihf
-      - run: cargo fmt --all --check && cargo fmt --manifest-path checks/cortex-m4/Cargo.toml --check
-      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: cargo test --locked
       - run: cargo test --locked --all-features
       - run: cargo test --locked --no-default-features
       - run: cargo test --locked --no-default-features --features std
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo fmt --all --check && cargo fmt --manifest-path checks/cortex-m4/Cargo.toml --check
+      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - run: cargo clippy --lib --no-default-features --locked -- -D warnings
+      - run: cargo doc --locked --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: -Dwarnings
+      - name: Check the oldest supported compiler
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo +1.95.0 check --locked --all-features
+      - run: cargo package --all-features --locked
+      - name: Check that working documents stay out of the release archive
+        run: |
+          cargo package --locked --list > "$RUNNER_TEMP/package-files"
+          if grep -E '^(concepts|specs|site|checks|[.](agents|claude|specify))/' "$RUNNER_TEMP/package-files"; then
+            exit 1
+          fi
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: cargo deny check
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup target add thumbv7em-none-eabihf
       - run: cargo check --locked --no-default-features --target thumbv7em-none-eabihf
-      - name: Run the Cortex-M4 command fixture
+      - name: Run the responder on an emulated Cortex-M4
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends qemu-system-arm
           cd checks/cortex-m4
           cargo build --release --locked
           timeout 30s cargo run --release --locked
-      - run: cargo doc --locked --all-features --no-deps
+
+  peers:
+    name: Independent implementations
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: BACnet/IP peers, and the results shown in the documentation
+        run: python3 tests/peers/run.py --check-page site/content/docs/status.md
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Secure Connect hubs and credentials
         env:
-          RUSTDOCFLAGS: -Dwarnings
-      - run: rustup toolchain install 1.95.0 --profile minimal && cargo +1.95.0 check --locked --all-features
-      - run: cargo package --all-features --locked
-      - name: Check that working documents stay out of the release archive
+          BACNET_SC_PEERS: 1
         run: |
-          cargo package --locked --list > "$RUNNER_TEMP/package-files"
-          if grep -E '^(concepts|specs|site|checks|[.](agents|specify))/' "$RUNNER_TEMP/package-files"; then
-            exit 1
-          fi
-  interop:
+          cargo build --locked --all-features
+          uv run tests/test_sc_credentials.py
+          uv run tests/test_sc_hub.py
+
+  mstp-vectors:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: bacnet-stack/bacnet-stack
           ref: 5922a38bee436923dec159bdea9bd21445ec2f38
           path: peer
-      - run: cmake -S peer -B peer/build -DBACNET_STACK_BUILD_APPS=ON -DBACDL_BIP=ON
-      - run: cmake --build peer/build --target server readprop readpropm writeprop --parallel 4
+          persist-credentials: false
       - run: scripts/check-mstp-vectors.sh peer
-      - run: cargo build --locked && python3 scripts/check-interop.py peer/build
-      - uses: astral-sh/setup-uv@v7
-      - name: Check staged Secure Connect credentials with independent issuance
-        run: cargo build --locked --features sc-pki && uv run tests/test_sc_credentials.py
-      - name: Read through independent primary and failover Secure Connect hubs
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libwebsockets-dev libssl-dev pkg-config
-          cmake -S peer -B peer/build-sc -DBACNET_STACK_BUILD_APPS=ON -DBACDL_BSC=ON -DBACDL_BIP=OFF
-          cmake --build peer/build-sc --target sc-hub server --parallel 4
-          cargo build --features sc-node --locked
-          BACNET_SC_PEER_BIN="$PWD/peer/build-sc" uv run tests/test_sc_hub.py
-      - name: Exercise asymmetric segmented reads against BACpypes3
-        run: uv run scripts/check-segmentation.py
-      - name: Exercise both COV delivery modes and recover a lost subscription
-        run: uv run scripts/check-cov.py
-      - name: Exercise routed reads and foreign registration across two IPv4 subnets
-        run: |
-          routing_env=$(mktemp -d)
-          uv venv "$routing_env"
-          uv pip install --python "$routing_env/bin/python" bacpypes3==0.1.0
-          sudo scripts/check-routing-subnets.sh "$routing_env/bin/python"

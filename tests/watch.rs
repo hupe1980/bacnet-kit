@@ -1,336 +1,242 @@
 #![cfg(feature = "std")]
+mod common;
 use bacnet_kit::{
-    Device, ObjectIdentifier, ObjectType, PropertyIdentifier as Prop,
-    client::{Client, WatchEvent, WatchOptions, WatchTrigger},
-    wire::MAX_FRAME,
+    StatusFlags, Value,
+    client::{Error, Source, Watch, WatchEvent, WatchOptions},
 };
-use bacnet_services::{
-    common::BACnetPropertyValue,
-    cov::{COVNotificationRequest, SubscribeCOVRequest},
-};
-use bytes::BytesMut;
+use common::{ai, apdu, client, device, frame};
 use std::{
-    net::{SocketAddr, UdpSocket},
-    thread,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-fn peers() -> (UdpSocket, Client) {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-    socket
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    let SocketAddr::V4(addr) = socket.local_addr().unwrap() else {
-        unreachable!()
-    };
-    (
-        socket,
-        Client::connect(addr, Duration::from_secs(1)).unwrap(),
-    )
-}
-fn recv(peer: &UdpSocket) -> (Vec<u8>, SocketAddr) {
-    let mut data = [0; MAX_FRAME + 1];
-    let (n, addr) = peer.recv_from(&mut data).unwrap();
-    (data[..n].to_vec(), addr)
-}
-fn send(peer: &UdpSocket, addr: SocketAddr, apdu: &[u8]) {
-    let [hi, lo] = ((apdu.len() + 6) as u16).to_be_bytes();
-    peer.send_to(&[&[0x81, 10, hi, lo, 1, 0], apdu].concat(), addr)
-        .unwrap();
-}
-fn read(peer: &UdpSocket, device: &Device, data: &[u8], addr: SocketAddr) {
-    assert_eq!(data[9], 12);
-    let mut out = [0; MAX_FRAME];
-    let n = device.respond(data, &mut out).unwrap().unwrap();
-    peer.send_to(&out[..n], addr).unwrap();
-}
-fn sample(peer: &UdpSocket, device: &Device) {
-    for _ in 0..4 {
-        let (data, addr) = recv(peer);
-        read(peer, device, &data, addr);
+const SUBSCRIBE: u8 = 5;
+
+fn options() -> WatchOptions {
+    WatchOptions {
+        interval: Duration::from_millis(400),
+        ..Default::default()
     }
 }
-fn control(peer: &UdpSocket) -> (SubscribeCOVRequest, u8, SocketAddr) {
-    let (data, addr) = recv(peer);
-    assert_eq!(data[9], 5);
-    (
-        SubscribeCOVRequest::decode(&data[10..]).unwrap(),
-        data[8],
-        addr,
-    )
+fn events(watch: &mut Watch, time: Duration) -> Vec<WatchEvent> {
+    let end = Instant::now() + time;
+    std::iter::from_fn(|| watch.next_until(end).unwrap()).collect()
 }
-fn cancel(peer: &UdpSocket, subscription: &SubscribeCOVRequest, addr: SocketAddr) {
-    let (req, id, source) = control(peer);
-    assert!(req.is_cancellation());
-    assert_eq!(
-        req.subscriber_process_identifier,
-        subscription.subscriber_process_identifier
-    );
-    assert_eq!(
-        req.monitored_object_identifier,
-        subscription.monitored_object_identifier
-    );
-    assert_eq!(source, addr);
-    send(peer, addr, &[0x20, id, 5]);
+fn values(events: &[WatchEvent], wanted: Source) -> Vec<f64> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            WatchEvent::Value { source, value, .. } if *source == wanted => value.as_f64(),
+            _ => None,
+        })
+        .collect()
 }
-fn note(req: &SubscribeCOVRequest) -> COVNotificationRequest {
-    let property = |id, value| BACnetPropertyValue {
-        property_identifier: id,
-        property_array_index: None,
-        value,
-        priority: None,
+/// Notification parameters for analog-input:1 of device 77.
+fn notice(process: u8, value: f32) -> Vec<u8> {
+    let mut body = vec![
+        0x09, process, 0x1c, 2, 0, 0, 77, 0x2c, 0, 0, 0, 1, 0x39, 60, 0x4e,
+    ];
+    body.extend([0x09, 85, 0x2e, 0x44]);
+    body.extend(value.to_be_bytes());
+    body.extend([0x2f, 0x09, 111, 0x2e, 0x82, 4, 0x40, 0x2f, 0x4f]);
+    body
+}
+
+#[test]
+fn notifications_carry_the_change() {
+    let p = device(1, |d| {
+        let request = apdu(d);
+        (request[3] == SUBSCRIBE).then(|| {
+            assert_eq!(request[4], 0x09, "one-octet process identifier");
+            let process = request[5];
+            let send = |process, value| frame(&[&[0x10, 2][..], &notice(process, value)].concat());
+            vec![
+                // Even before the acknowledgement, and for another process.
+                send(process, 5.0),
+                frame(&[0x20, request[2], SUBSCRIBE]),
+                send(process.wrapping_add(100), 99.0),
+                send(process, 6.0),
+            ]
+        })
+    });
+    let mut watch = client(&p).watch(ai(1), options()).unwrap();
+    let events = events(&mut watch, Duration::from_millis(300));
+    assert_eq!(values(&events, Source::Notification), [5.0, 6.0]);
+    assert_eq!(values(&events, Source::Read), [1.0]);
+    assert!(watch.is_subscribed());
+    let Some(WatchEvent::Value { status, .. }) = events.last() else {
+        panic!("{events:?}")
     };
-    COVNotificationRequest {
-        subscriber_process_identifier: req.subscriber_process_identifier,
-        initiating_device_identifier: ObjectIdentifier::new(ObjectType::DEVICE, 123).unwrap(),
-        monitored_object_identifier: req.monitored_object_identifier,
-        time_remaining: 1,
-        list_of_values: vec![
-            property(Prop::PRESENT_VALUE, vec![0x44, 0x42, 0xc6, 0, 0]),
-            property(Prop::STATUS_FLAGS, vec![0x82, 4, 0]),
-        ],
+    assert_eq!(*status, Some(StatusFlags::FAULT));
+}
+
+#[test]
+fn confirmed_notifications_are_acknowledged_and_not_repeated() {
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let log = received.clone();
+    let p = device(1, move |d| {
+        let request = apdu(d);
+        if request[0] >> 4 != 0 {
+            log.lock().unwrap().push(request.to_vec());
+            return Some(vec![]);
+        }
+        (request[3] == SUBSCRIBE).then(|| {
+            let process = request[5];
+            let send =
+                |invoke, process| frame(&[&[0, 5, invoke, 1][..], &notice(process, 5.0)].concat());
+            vec![
+                frame(&[0x20, request[2], SUBSCRIBE]),
+                send(40, process),
+                send(40, process),
+                send(41, process.wrapping_add(100)),
+            ]
+        })
+    });
+    let options = WatchOptions {
+        confirmed: true,
+        ..options()
+    };
+    let mut watch = client(&p).watch(ai(1), options).unwrap();
+    let events = events(&mut watch, Duration::from_millis(300));
+    assert_eq!(values(&events, Source::Notification), [5.0]);
+    let expected = [
+        vec![0x20, 40, 1],
+        vec![0x20, 40, 1],
+        // Unknown subscription.
+        vec![0x50, 41, 1, 0x91, 5, 0x91, 79],
+    ];
+    assert_eq!(*received.lock().unwrap(), expected);
+}
+
+#[test]
+fn a_refused_subscription_leaves_timed_reads() {
+    // The responder itself has no SubscribeCOV.
+    let p = device(1, |_| None);
+    let mut watch = client(&p).watch(ai(1), options()).unwrap();
+    let events = events(&mut watch, Duration::from_millis(1000));
+    assert_eq!(values(&events, Source::Read), [1.0, 1.0, 1.0]);
+    let refused = |e: &&WatchEvent| matches!(e, WatchEvent::SubscriptionFailed(Error::Refused(_)));
+    assert_eq!(events.iter().filter(refused).count(), 1);
+}
+
+#[test]
+fn a_lost_subscription_request_is_repeated() {
+    let mut requests = Vec::new();
+    let p = device(1, move |d| {
+        let request = apdu(d);
+        (request[3] == SUBSCRIBE).then(|| {
+            requests.push(request.to_vec());
+            assert_eq!(requests[0], request);
+            match requests.len() {
+                1 => vec![],
+                _ => vec![frame(&[0x20, request[2], SUBSCRIBE])],
+            }
+        })
+    });
+    let mut watch = client(&p).watch(ai(1), options()).unwrap();
+    let events = events(&mut watch, Duration::from_millis(350));
+    assert!(events.iter().any(|e| matches!(e, WatchEvent::Subscribed)));
+}
+
+#[test]
+fn a_device_that_disappears_is_reported() {
+    let mut reads = 0;
+    let p = device(1, move |d| {
+        if apdu(d)[3] != SUBSCRIBE {
+            reads += 1;
+        }
+        // The first read needs a few requests; then silence.
+        (reads > 3).then(Vec::new)
+    });
+    let mut watch = client(&p).watch(ai(1), options()).unwrap();
+    let events = events(&mut watch, Duration::from_millis(1500));
+    assert_eq!(values(&events, Source::Read)[0], 1.0);
+    let failed = |e: &WatchEvent| matches!(e, WatchEvent::ReadFailed(Error::Timeout));
+    assert!(events.iter().any(failed), "{events:?}");
+}
+
+#[test]
+fn cancel_ends_the_subscription() {
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let log = received.clone();
+    let p = device(1, move |d| {
+        let request = apdu(d);
+        (request[3] == SUBSCRIBE).then(|| {
+            log.lock().unwrap().push(request[4..].to_vec());
+            vec![frame(&[0x20, request[2], SUBSCRIBE])]
+        })
+    });
+    let mut watch = client(&p).watch(ai(1), options()).unwrap();
+    events(&mut watch, Duration::from_millis(100));
+    watch.cancel();
+    let received = received.lock().unwrap();
+    assert_eq!(received.len(), 2);
+    // Without "confirmed" and "lifetime": a cancellation (clause 13.14.1.1.4).
+    assert_eq!(received[1], received[0][..7]);
+}
+
+#[test]
+fn impossible_options_are_refused() {
+    let p = device(1, |_| None);
+    for bad in [
+        WatchOptions {
+            lease: Duration::from_secs(1),
+            ..options()
+        },
+        WatchOptions {
+            interval: Duration::ZERO,
+            ..options()
+        },
+    ] {
+        assert!(client(&p).watch(ai(1), bad).is_err());
     }
 }
-fn notify(peer: &UdpSocket, addr: SocketAddr, confirmed: bool, n: &COVNotificationRequest) {
-    let mut b = BytesMut::from(if confirmed {
-        &[0, 5, 42, 1][..]
-    } else {
-        &[0x10, 2]
+
+#[test]
+fn values_of_every_point_type_are_reported() {
+    let p = device(1, |d| {
+        let request = apdu(d);
+        (request[3] == SUBSCRIBE).then(|| {
+            let mut body = notice(request[5], 0.0);
+            // Replace the REAL with an enumerated value.
+            body.splice(18..23, [0x91, 1]);
+            vec![frame(&[&[0x10, 2][..], &body].concat())]
+        })
     });
-    n.encode(&mut b);
-    send(peer, addr, &b);
-}
-fn end() -> Instant {
-    Instant::now() + Duration::from_secs(3)
+    let mut watch = client(&p).watch(ai(1), options()).unwrap();
+    let events = events(&mut watch, Duration::from_millis(100));
+    let found = events.iter().any(|e| {
+        matches!(e, WatchEvent::Value { source: Source::Notification, value, .. }
+            if *value == Value::Enumerated(1))
+    });
+    assert!(found, "{events:?}");
 }
 
 #[test]
-fn only_matching_notifications_trigger_verified_readback() {
-    // 005-cov-watch/SR-001
-    let (peer, client) = peers();
-    let (ready, wait) = std::sync::mpsc::channel();
-    let worker = thread::spawn(move || {
-        let device = Device::new(123, 0, 21.5).unwrap();
-        sample(&peer, &device);
-        let (req, id, addr) = control(&peer);
-        assert_eq!(req.issue_confirmed_notifications, Some(true));
-        let good = note(&req);
-        send(&peer, addr, &[0x20, id.wrapping_add(1), 5]);
-        send(&peer, addr, &[0x20, id, 12]);
-        let foreign = UdpSocket::bind("127.0.0.1:0").unwrap();
-        send(&foreign, addr, &[0x20, id, 5]);
-        notify(&foreign, addr, true, &good);
-        notify(&peer, addr, false, &good);
-        for field in 0..3 {
-            let mut bad = good.clone();
-            match field {
-                0 => {
-                    bad.subscriber_process_identifier =
-                        bad.subscriber_process_identifier.wrapping_add(1)
-                }
-                1 => {
-                    bad.initiating_device_identifier =
-                        ObjectIdentifier::new(ObjectType::DEVICE, 124).unwrap()
-                }
-                _ => {
-                    bad.monitored_object_identifier =
-                        ObjectIdentifier::new(ObjectType::ANALOG_INPUT, 2).unwrap()
-                }
-            }
-            notify(&peer, addr, true, &bad);
-            assert_eq!(&recv(&peer).0[6..], &[0x50, 42, 1, 0x91, 5, 0x91, 79]);
+fn a_forgotten_subscription_does_not_hide_a_change() {
+    let mut reads = 0;
+    let p = device(1, move |d| {
+        let request = apdu(d);
+        if request[3] == SUBSCRIBE {
+            // Acknowledged, and never served.
+            return Some(vec![frame(&[0x20, request[2], SUBSCRIBE])]);
         }
-        send(&peer, addr, &[0x0c, 5, 42, 0, 1, 1, 0]);
-        assert_eq!(&recv(&peer).0[6..], &[0x71, 42, 4]);
-        let mut bad = good.clone();
-        bad.list_of_values.pop();
-        notify(&peer, addr, true, &bad);
-        assert_eq!(recv(&peer).0[6], 0x50);
-        send(&peer, addr, &[0, 5, 42, 1, 0]);
-        assert_eq!(recv(&peer).0[6], 0x60);
-        send(&peer, addr, &[0x20, id, 5]);
-        wait.recv_timeout(Duration::from_secs(2)).unwrap();
-        notify(&peer, addr, true, &good);
-        assert_eq!(&recv(&peer).0[6..], &[0x20, 42, 1]);
-        sample(&peer, &device);
-        cancel(&peer, &req, addr);
+        reads += 1;
+        // Later single reads show another value.
+        (reads > 3 && request[3] == 14).then(|| {
+            let mut points = [bacnet_kit::device::Point::analog_input(
+                1,
+                "Input 1",
+                9.0,
+                bacnet_kit::EngineeringUnits::PERCENT,
+            )];
+            common::respond(d, &mut points)
+        })
     });
-    let mut w = client
-        .watch(
-            123,
-            1,
-            WatchOptions {
-                confirmed: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert!(matches!(
-        w.next_until(end()).unwrap(),
-        Some(WatchEvent::Subscribed)
-    ));
-    assert!(
-        w.next_until(Instant::now() + Duration::from_millis(30))
-            .unwrap()
-            .is_none()
-    );
-    ready.send(()).unwrap();
-    let Some(WatchEvent::Observation {
-        trigger: WatchTrigger::Notification,
-        sample,
-        ..
-    }) = w.next_until(end()).unwrap()
-    else {
-        panic!("missing notification")
-    };
-    assert_eq!(sample.value, 21.5); // Payload claimed 99. Only a readback can supply a sample.
-    w.cancel().unwrap();
-    worker.join().unwrap();
-}
-
-#[test]
-fn failed_verification_preserves_time_and_recovery_marks_gap() {
-    // 005-cov-watch/SR-003
-    let (peer, client) = peers();
-    let worker = thread::spawn(move || {
-        let mut device = Device::new(123, 0, 21.5).unwrap();
-        sample(&peer, &device);
-        let (req, id, addr) = control(&peer);
-        send(&peer, addr, &[0x20, id, 5]);
-        for _ in 0..2 {
-            let (q, src) = recv(&peer);
-            read(&peer, &device, &q, src);
-        }
-        let (units, src) = recv(&peer);
-        assert_eq!(units.last(), Some(&117));
-        send(&peer, src, &[0x50, units[8], 12, 0x91, 2, 0x91, 32]);
-        device.set_fault(true);
-        sample(&peer, &device);
-        cancel(&peer, &req, addr);
-    });
-    let age = Duration::from_millis(240);
-    let mut w = client
-        .watch(
-            123,
-            1,
-            WatchOptions {
-                max_age: age,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let baseline = w.latest().observed_at;
-    assert!(matches!(
-        w.next_until(end()).unwrap(),
-        Some(WatchEvent::Subscribed)
-    ));
-    assert!(matches!(
-        w.next_until(end()).unwrap(),
-        Some(WatchEvent::VerificationFailed(_))
-    ));
-    assert_eq!(w.latest().observed_at, baseline);
-    let Some(WatchEvent::Observation {
-        sample,
-        gap: true,
-        trigger: WatchTrigger::Verification,
-    }) = w.next_until(end()).unwrap()
-    else {
-        panic!("missing recovery")
-    };
-    assert!(sample.flags.fault && sample.observed_at > baseline);
-    w.cancel().unwrap();
-    worker.join().unwrap();
-}
-
-#[test]
-fn burst_coalesces_and_renewal_still_runs() {
-    // 005-cov-watch/SR-002
-    let (peer, client) = peers();
-    let worker = thread::spawn(move || {
-        let device = Device::new(123, 0, 21.5).unwrap();
-        sample(&peer, &device);
-        let (req, id, addr) = control(&peer);
-        send(&peer, addr, &[0x20, id, 5]);
-        let sender = peer.try_clone().unwrap();
-        let writer = thread::spawn(move || {
-            let n = note(&req);
-            for _ in 0..100 {
-                notify(&sender, addr, false, &n);
-                thread::sleep(Duration::from_millis(5));
-            }
-        });
-        let (mut reads, mut renewals) = (0, 0);
-        loop {
-            let (data, src) = recv(&peer);
-            if data[9] == 12 {
-                reads += 1;
-                read(&peer, &device, &data, src);
-            } else {
-                let req = SubscribeCOVRequest::decode(&data[10..]).unwrap();
-                send(&peer, src, &[0x20, data[8], 5]);
-                if req.is_cancellation() {
-                    break;
-                }
-                renewals += 1;
-            }
-        }
-        writer.join().unwrap();
-        (reads, renewals)
-    });
-    let mut watch = client
-        .watch(
-            123,
-            1,
-            WatchOptions {
-                lease_seconds: 1,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let until = Instant::now() + Duration::from_millis(800);
-    let mut received = 0;
-    while let Some(e) = watch.next_until(until).unwrap() {
-        if matches!(
-            e,
-            WatchEvent::Observation {
-                trigger: WatchTrigger::Notification,
-                ..
-            }
-        ) {
-            received += 1;
-        }
-    }
-    watch.cancel().unwrap();
-    let (reads, renewals) = worker.join().unwrap();
-    assert_eq!(renewals, 1);
-    assert!((1..=8).contains(&received));
-    assert_eq!(reads, 4 * received);
-}
-
-#[test]
-fn lost_subscription_ack_still_allows_explicit_cancellation() {
-    let (peer, client) = peers();
-    let worker = thread::spawn(move || {
-        sample(&peer, &Device::new(123, 0, 21.5).unwrap());
-        let (req, _, addr) = control(&peer);
-        cancel(&peer, &req, addr);
-    });
-    let mut watch = client
-        .watch(
-            123,
-            1,
-            WatchOptions {
-                lease_seconds: 1,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert!(matches!(
-        watch.next_until(end()).unwrap(),
-        Some(WatchEvent::SubscriptionFailed(
-            bacnet_kit::client::Error::Timeout
-        ))
-    ));
-    watch.cancel().unwrap();
-    worker.join().unwrap();
+    let mut watch = client(&p).watch(ai(1), options()).unwrap();
+    let events = events(&mut watch, Duration::from_millis(1700));
+    assert!(watch.is_subscribed());
+    assert_eq!(values(&events, Source::Notification), []);
+    assert_eq!(values(&events, Source::Read).first(), Some(&1.0));
+    assert_eq!(values(&events, Source::Read).last(), Some(&9.0));
 }

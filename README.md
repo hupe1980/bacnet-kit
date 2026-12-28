@@ -1,59 +1,69 @@
 # bacnet-kit
 
-Commission BACnet devices from the command line or a Rust application. Read values, units and status over BACnet/IP, read a property through a Secure Connect hub, or inspect a captured MS/TP frame offline.
+[![Crates.io](https://img.shields.io/crates/v/bacnet-kit)](https://crates.io/crates/bacnet-kit) [![Docs](https://img.shields.io/docsrs/bacnet-kit)](https://docs.rs/bacnet-kit)
 
-## Install and try it
-
-Install the CLI with Homebrew, or use Cargo with Rust 1.95 or later. Both commands below include Secure Connect.
+BACnet command line tool and Rust library: find, read and command devices over BACnet/IP, or turn firmware into a BACnet device.
 
 ```sh
 brew install hupe1980/tap/bacnet-kit
-# Or with Cargo
+# or, with Rust 1.95 or later
 cargo install bacnet-kit --locked --features sc-node
+
+bacnet-kit demo
 ```
 
-`bacnet-kit demo` starts a private loopback device, reads its temperature and exits.
+The demo needs no device. It simulates an air handler, reads it and commands its setpoint.
 
-```text
-Analog Input 1   21.5 °C
-Status           normal
-```
-
-For an interactive session, start `bacnet-kit serve` in one terminal. In another, try:
+## At the device
 
 ```sh
-bacnet-kit inspect 127.0.0.1:47808
-bacnet-kit read 127.0.0.1:47808 1
-bacnet-kit batch --help
+bacnet-kit discover
+bacnet-kit inspect 192.0.2.10 --values
+bacnet-kit read 192.0.2.10 ai:1 av:1
+bacnet-kit write 192.0.2.10 av:1 23.5 --priority 8
+bacnet-kit write 192.0.2.10 av:1 null --priority 8
 ```
 
-## Choose a workflow
+```text
+analog-input:1  Supply temperature  21.5 degrees-celsius  [fault]
+analog-value:1  Temperature setpoint  21 degrees-celsius
+```
 
-| Task | Command |
+There are also commands to watch changes, to download trend logs, alarms and files, to reach devices behind routers and broadcast managers, to read through a Secure Connect hub, and to check an MS/TP frame. `--json` prints one object per line for scripts. The [field guide](https://hupe1980.github.io/bacnet-kit/docs/) explains each task.
+
+## In Rust
+
+```rust
+use bacnet_kit::{Value, client::{Client, Options}, parse_object};
+
+let mut client = Client::connect("192.0.2.10:47808".parse()?, Options::default())?;
+let temperature = client.point(parse_object("ai:1")?)?;
+let report = client.command(parse_object("av:1")?, 8, &Value::Real(23.5))?;
+println!("{:?}, now {:?}", temperature.value, report.effective);
+```
+
+The client blocks and brings no async runtime. It repeats an unanswered read, but never a write: if the acknowledgement is lost, you get `OutcomeUnknown` and decide.
+
+For firmware, turn off the default features. The [responder](https://hupe1980.github.io/bacnet-kit/docs/device/) serves your own points without an allocator, and asks your code before it accepts a command.
+
+| Feature | Adds |
 | --- | --- |
-| Read multiple properties or array entries | `batch` |
-| Watch an Analog Input with verified readback | `watch` |
-| Test priority writes and relinquishment on the simulator | `command-demo` |
-| Read a routed station or receive forwarded announcements | `read` with a routed target, or `foreign` |
-| Check staged credentials or read through a Secure Connect hub | `sc-check`, `sc-read` |
-| Inspect one captured MS/TP frame | `mstp-frame` |
-| Capture the reference device’s capability worksheet | `pics` |
+| none | Responder and MS/TP frame inspector, `no_std` |
+| `std` | Client |
+| `cli` (default) | The `bacnet-kit` program |
+| `sc-pki` | Check Secure Connect credentials offline |
+| `sc-node` | Read through a Secure Connect hub |
 
-The [field guide](https://hupe1980.github.io/bacnet-kit/docs/) includes worked examples, expected output and troubleshooting.
+## Status
 
-## Use the library
+Early software: interfaces can change with every minor version until 1.0.
 
-For the blocking BACnet/IP client, add this dependency to `Cargo.toml`:
+CI tests the kit against six independent BACnet implementations in C, Java, C#, Python and TypeScript, against real Secure Connect hubs, and on an emulated Cortex-M4. It has not been tested against commercial controllers, and it is not certified. The [status page](https://hupe1980.github.io/bacnet-kit/docs/status/) lists every peer, its version, the results and the limits.
 
-```toml
-[dependencies]
-bacnet-kit = { version = "0.1", default-features = false, features = ["std"] }
-```
-
-Omit `features = ["std"]` for the allocator-free responder and MS/TP inspector. Enable `sc-node` for host-side TLS reads through a primary or failover hub. [Rust API reference](https://docs.rs/bacnet-kit)
+BACnet/IP has no authentication. Read the [security policy](https://github.com/hupe1980/bacnet-kit/blob/main/SECURITY.md) before you connect networks.
 
 ## Development
 
-Run `just check` for host tests and linting, `just firmware` for the Cortex-M4 fixture, or `just site` to preview the field guide. [Interoperability checks](https://hupe1980.github.io/bacnet-kit/docs/verification/)
+`just check` runs the local checks, `just peers` the independent implementations (Docker), and `just firmware` the Cortex-M4 check (QEMU).
 
 Licensed under [MIT](https://github.com/hupe1980/bacnet-kit/blob/main/LICENSE-MIT) or [Apache-2.0](https://github.com/hupe1980/bacnet-kit/blob/main/LICENSE-APACHE).

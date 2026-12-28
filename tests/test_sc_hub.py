@@ -2,14 +2,14 @@
 # requires-python = ">=3.11"
 # dependencies = ["cryptography==50.0.2", "websockets==15.0.1"]
 # ///
-"""Exercise sc-read on loopback with temporary identities and optional pinned C peers."""
+"""Exercise sc-read on loopback with temporary identities and, if asked, bacnet-stack in Docker."""
 
 import asyncio
 import contextlib
 import ipaddress
+import json
 import logging
 import os
-import socket
 import ssl
 import struct
 import subprocess
@@ -35,17 +35,11 @@ POINT = "analog-input:1/present-value"
 PEM = serialization.Encoding.PEM
 
 
-def port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 def uri(p):
     return f"wss://127.0.0.1:{p}/"
 
 
-def issue(folder, label, issuer=None, with_ip=False):
+def issue(folder, label, issuer=None, host=None):
     k = ec.generate_private_key(ec.SECP256R1())
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, label)])
     ca = issuer is None
@@ -69,10 +63,13 @@ def issue(folder, label, issuer=None, with_ip=False):
             False,
         )
     )
-    if with_ip:
+    if host:
         builder = builder.add_extension(
             x509.SubjectAlternativeName(
-                [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+                [
+                    x509.DNSName(host),
+                    x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+                ]
             ),
             False,
         )
@@ -222,7 +219,6 @@ class HubReads(unittest.IsolatedAsyncioTestCase):
             if end[:2] == b"\x08\0":
                 await ws.send(b"\x09\0" + end[2:4])
 
-    # 008-sc-hub-read/SR-001
     async def test_mutual_auth(self):
         async def unexpected(ws):
             self.fail("peer admitted before mutual authentication")
@@ -242,7 +238,6 @@ class HubReads(unittest.IsolatedAsyncioTestCase):
         endpoint = await self.fixture(self.answer)
         self.assertIn("23.5", await self.run_read(endpoint))
 
-    # 008-sc-hub-read/SR-002
     async def test_correlated_reply_and_terminal_error(self):
         endpoint = await self.fixture(self.answer)
         self.assertIn("23.5", await self.run_read(endpoint))
@@ -258,12 +253,11 @@ class HubReads(unittest.IsolatedAsyncioTestCase):
 
         failed = await self.fixture(error)
         self.assertIn(
-            "class 2, code 32",
+            "unknown-property (property error)",
             await self.run_read(failed, "--failover", endpoint, ok=False),
         )
         self.assertEqual(len(self.received), 2)
 
-    # 008-sc-hub-read/SR-003
     async def test_failover_and_deadline(self):
         async def lost(ws):
             await self.accept(ws)
@@ -292,7 +286,46 @@ class HubReads(unittest.IsolatedAsyncioTestCase):
         slow = await self.fixture(unrelated)
         self.assertIn("Connect-Accept", await self.run_read(slow, ok=False))
 
-    # 008-sc-hub-read/SR-003
+    async def test_hub_control_messages(self):
+        """A taken address is replaced once, a heartbeat answered, a refusal reported."""
+
+        def refuse(req, code):
+            # BVLC-Result, NAK for Connect-Request: class communication.
+            detail = bytes([6, 1, 0]) + struct.pack(">HH", 7, code)
+            return b"\0\0" + req[2:4] + detail
+
+        addresses = []
+
+        async def taken(ws):
+            req = await ws.recv()
+            addresses.append(req[4:10])
+            # NODE_DUPLICATE_VMAC
+            await ws.send(refuse(req, 151))
+            frame = await self.accept(ws)
+            addresses.append(self.received[-1][:6])
+            await ws.send(bytes.fromhex("0a000777"))
+            self.assertEqual(await ws.recv(), bytes.fromhex("0b000777"))
+            await ws.send(
+                b"\x01\x08\0\x16"
+                + FIELD
+                + bytes([1, 0, 0x30, frame[14], 12])
+                + frame[16:]
+                + bytes.fromhex("3e4441bc00003f")
+            )
+            await self.disconnect(ws)
+
+        self.assertIn("23.5", await self.run_read(await self.fixture(taken)))
+        self.assertNotEqual(*addresses)
+
+        async def refused(ws):
+            req = await ws.recv()
+            # Any other code ends the attempt.
+            await ws.send(refuse(req, 0))
+            await ws.wait_closed()
+
+        result = await self.run_read(await self.fixture(refused), ok=False)
+        self.assertIn("refused", result)
+
     async def test_receive_bounds(self):
         async def silent(ws):
             frame = await self.accept(ws)
@@ -329,7 +362,6 @@ class HubReads(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertIn("invalid hub", await self.run_read(uri_text, ok=False))
 
-    # 008-sc-hub-read/SR-001
     async def test_revoked_hub(self):
         ca, subject = self.site
         leaf = x509.load_pem_x509_certificate((self.stage / "hub.pem").read_bytes())
@@ -406,78 +438,78 @@ class HubReads(unittest.IsolatedAsyncioTestCase):
         raise AssertionError(f"Device 4200 did not announce on {hub}: {last}")
 
     @unittest.skipUnless(
-        os.environ.get("BACNET_SC_PEER_BIN"),
-        "set BACNET_SC_PEER_BIN to run the independent C topology",
+        os.environ.get("BACNET_SC_PEERS"),
+        "set BACNET_SC_PEERS=1 to run bacnet-stack hubs and a device in Docker",
     )
     async def test_independent_hubs(self):
-        build = Path(os.environ["BACNET_SC_PEER_BIN"]).resolve()
-        for name in ("primary", "backup", "field", "observer"):
-            issue(self.stage, name, self.site, with_ip=True)
-        first, second = port(), port()
-        while first == second:
-            second = port()
+        peers = json.loads(
+            Path(__file__).with_name("peers").joinpath("peers.json").read_text()
+        )
+        issue(self.stage, "observer", self.site)
+        network = f"bacnet-kit-sc-{os.getpid()}"
 
-        def start(name, instance, listen=None):
-            work = self.stage / name
-            work.mkdir()
-            log = (work / "peer.log").open("w+")
-            self.addCleanup(log.close)
-            for filename in ("site.pem", f"{name}.pem", f"{name}.key"):
-                (work / filename).hardlink_to(self.stage / filename)
-            env = {
-                **os.environ,
-                "BACNET_DATALINK": "bsc",
-                "BACNET_SC_ISSUER_1_CERTIFICATE_FILE": "site.pem",
-                "BACNET_SC_OPERATIONAL_CERTIFICATE_FILE": f"{name}.pem",
-                "BACNET_SC_OPERATIONAL_CERTIFICATE_PRIVATE_KEY_FILE": f"{name}.key",
-                "BACNET_SC_PRIMARY_HUB_URI": uri(listen or first),
-                "BACNET_SC_FAILOVER_HUB_URI": uri(listen or second),
-            }
-            env.pop("BACNET_SC_SELFSIGNED_ENABLED", None)
-            if listen:
-                env["BACNET_SC_HUB_FUNCTION_BINDING"] = f"lo:{listen}"
-            process = subprocess.Popen(
-                [build / ("bacschub" if listen else "bacserv"), str(instance), name],
-                env=env,
-                cwd=work,
-                stdout=log,
-                stderr=subprocess.STDOUT,
+        def docker(*args):
+            done = subprocess.run(["docker", *args], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return done.stdout.strip()
+
+        def start(name, *command, options=()):
+            """Start a peer whose certificate carries its host name."""
+            issue(self.stage, name, self.site, host=name)
+            certs = self.stage / f"{name}-certs"
+            certs.mkdir()
+            for source, target in (
+                ("site.pem", "ca.pem"),
+                (f"{name}.pem", "cert.pem"),
+                (f"{name}.key", "key.pem"),
+            ):
+                (certs / target).write_bytes((self.stage / source).read_bytes())
+                # The image runs as another user.
+                (certs / target).chmod(0o644)
+            certs.chmod(0o755)
+            container = f"{network}-{name}"
+            docker(
+                *("run", "-d", "--name", container, "--network", network),
+                *("--network-alias", name, "-v", f"{certs}:/certs:ro", *options),
+                *(peers["secure_connect"], *command),
             )
+            self.addCleanup(
+                subprocess.run, ["docker", "rm", "-f", container], capture_output=True
+            )
+            return container
 
-            def stop():
-                if process.poll() is None:
-                    process.kill()
-                process.wait(timeout=3)
+        def hub_uri(container):
+            shown = docker("port", container, "4443/tcp")
+            return uri(int(shown.splitlines()[0].rsplit(":", 1)[1]))
 
-            self.addCleanup(stop)
-            return process
-
-        primary = start("primary", 4001, first)
-        start("backup", 4002, second)
-        start("field", 4200)
+        docker("network", "create", network)
+        self.addCleanup(
+            subprocess.run, ["docker", "network", "rm", network], capture_output=True
+        )
+        publish = ("-p", "127.0.0.1::4443")
+        primary = start("primary", "hub", "4001", options=publish)
+        backup = start("backup", "hub", "4002", options=publish)
+        first, second = hub_uri(primary), hub_uri(backup)
+        hubs = (
+            *("-e", "BACNET_SC_PRIMARY_HUB_URI=wss://primary:4443/"),
+            *("-e", "BACNET_SC_FAILOVER_HUB_URI=wss://backup:4443/"),
+        )
+        field = start("field", "device", "4200", options=hubs)
         try:
-            station = await self.locate_field(uri(first))
-            result = await self.run_read(
-                uri(first), "--failover", uri(second), station=station
-            )
-            self.assertIn("Hub              primary", result)
-            self.assertIn(POINT + "  0\n", result)
-            primary.terminate()
-            await asyncio.to_thread(primary.wait, 5)
-            self.assertEqual(await self.locate_field(uri(second)), station)
+            station = await self.locate_field(first)
+            result = await self.run_read(first, "--failover", second, station=station)
+            self.assertNotIn("failover", result)
+            self.assertIn("analog-input:1/present-value  0\n", result)
+            docker("kill", primary)
+            self.assertEqual(await self.locate_field(second), station)
             recovered = await self.run_read(
-                uri(first), "--failover", uri(second), station=station
+                first, "--failover", second, station=station
             )
-            self.assertIn("Hub              failover", recovered)
-            self.assertIn(POINT + "  0\n", recovered)
-            print(
-                f"Device 4200 at {station}: primary and failover both returned Analog Input 1 = 0"
-            )
+            self.assertIn("used the failover hub", recovered)
+            self.assertIn("analog-input:1/present-value  0\n", recovered)
         except Exception:
-            for name in ("primary", "backup", "field"):
-                print(
-                    (self.stage / name / "peer.log").read_text(errors="replace")[-1600:]
-                )
+            for container in (primary, backup, field):
+                print(docker("logs", "--tail", "15", container))
             raise
 
 
